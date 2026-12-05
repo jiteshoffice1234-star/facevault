@@ -1,9 +1,13 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
-import type { CSSProperties } from 'react'
-import { detectFromImage, getLandmarker, toEngineImage, imageBitmapFromFile } from '../lib/faceEngine'
+import { detectFromImage, detectFromVideo, imageBitmapFromFile, toEngineImage } from '../lib/faceEngine'
 import type { Landmarks } from '../lib/geometry'
 import { analyzeFace } from '../lib/analysis'
 import type { FaceAnalysis } from '../lib/analysis'
+import { gradeFrame, QUALITY_MESSAGES } from '../lib/quality'
+import type { FrameQuality } from '../lib/quality'
+import { aggregateFrames, DEFAULT_SCAN_SETTINGS } from '../lib/scan'
+import type { ScanCandidate } from '../lib/scan'
+import { LM } from '../lib/landmarks'
 import { css, btn, GradText, Pill } from '../components/ui'
 import { CameraIcon, UploadIcon, LockIcon, RefreshIcon, CloseIcon, SparkIcon } from '../components/icons'
 import AiReport from '../components/AiReport'
@@ -15,432 +19,672 @@ interface ScanPageProps {
   initialImage?: string | null
 }
 
-type Stage = 'idle' | 'ready' | 'scanning' | 'analyzed'
+type Stage = 'idle' | 'starting' | 'live' | 'capturing' | 'analyzing' | 'analyzed' | 'error'
+
+/** How many consecutive "ready" frames (~10/s) before auto-capture arms. */
+const READY_STREAK_NEEDED = 10
+/** Frames collected for the multi-frame pipeline. */
+const CAPTURE_FRAMES = DEFAULT_SCAN_SETTINGS.requiredFrames
+/** The preview canvas is a mirrored square crop of the camera feed. */
+const PREVIEW_SIZE = 720
 
 const FACE_GUIDE_IDX = [
   10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400,
   377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109,
 ]
 
-export default function ScanPage({ onAnalyzed, initialAnalysis, initialLandmarks, initialImage }: ScanPageProps) {
+const ISSUE_LABELS: Record<string, string> = {
+  'no-face': 'No face',
+  'multiple-faces': 'One person only',
+  'too-far': 'Move closer',
+  'too-close': 'Move back',
+  'off-center': 'Center your face',
+  'dark': 'More light',
+  'bright': 'Too much light',
+  'blurry': 'Hold still - camera moving',
+  'low-resolution': 'Increase camera quality',
+  'head-turn': 'Look straight ahead',
+  'head-tilt': 'Level your head',
+  'eyes-closed': 'Eyes open',
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+export default function ScanPage({ onAnalyzed, initialAnalysis, initialLandmarks }: ScanPageProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const overlayRef = useRef<HTMLCanvasElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const rafRef = useRef<number | null>(null)
+  const streamRef = useRef<MediaStream | null>(null)
+  const prevMeshRef = useRef<Landmarks | null>(null)
+  const readyStreakRef = useRef(0)
+  const stageRef = useRef<Stage>(initialAnalysis ? 'analyzed' : 'idle')
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const runningRef = useRef(false)
+  const seqRef = useRef<number>(0)
+
   const [stage, setStage] = useState<Stage>(initialAnalysis ? 'analyzed' : 'idle')
-  const [cameraActive, setCameraActive] = useState(false)
-  const [stream, setStream] = useState<MediaStream | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [captured, setCaptured] = useState<HTMLCanvasElement | null>(null)
   const [result, setResult] = useState<FaceAnalysis | null>(initialAnalysis ?? null)
   const [landmarks, setLandmarks] = useState<Landmarks | null>(initialLandmarks ?? null)
-  const [cameraFailed, setCameraFailed] = useState(false)
   const [modelLoading, setModelLoading] = useState(false)
+  const [quality, setQuality] = useState<FrameQuality | null>(null)
+  const [readyStreak, setReadyStreak] = useState(0)
+  const [countdown, setCountdown] = useState<number | null>(null)
+  const [showOverlay, setShowOverlay] = useState(true)
 
-  const startCamera = useCallback(async () => {
-    if (cameraFailed) return
-    try {
-      const s = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 720 }, height: { ideal: 720 } },
-        audio: false,
-      })
-      setStream(s)
-      setCameraActive(true)
-      setStage('ready')
-      setError(null)
-    } catch {
-      setCameraFailed(true)
-      setError('Camera unavailable. You can still upload a photo.')
-    }
-  }, [cameraFailed])
-
-  useEffect(() => {
-    if (!stream || !videoRef.current) return
-    videoRef.current.srcObject = stream
-    void videoRef.current.play().catch(() => setError('Could not play camera feed.'))
-  }, [stream])
+  const setStageBoth = useCallback((s: Stage) => {
+    stageRef.current = s
+    setStage(s)
+  }, [])
 
   const stopCamera = useCallback(() => {
-    if (rafRef.current) cancelAnimationFrame(rafRef.current)
-    if (stream) stream.getTracks().forEach((t) => t.stop())
-    setStream(null)
-    setCameraActive(false)
-  }, [stream])
-
-  useEffect(() => {
-    return () => {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current)
-      if (stream) stream.getTracks().forEach((t) => t.stop())
+    runningRef.current = false
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
     }
-  }, [stream])
-
-  const drawPreview = useCallback(() => {
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) track.stop()
+      streamRef.current = null
+    }
     const video = videoRef.current
+    if (video) {
+      video.srcObject = null
+    }
+    prevMeshRef.current = null
+    readyStreakRef.current = 0
+    setReadyStreak(0)
+  }, [])
+
+  useEffect(() => () => stopCamera(), [stopCamera])
+
+  /** Collect a burst of frames and run the multi-frame pipeline. */
+  const collectAndAnalyze = useCallback(async () => {
     const canvas = canvasRef.current
-    if (!video || !canvas) return
-    if (video.videoWidth === 0 || video.videoHeight === 0) return
-    const w = 720
-    const h = 720
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w
-      canvas.height = h
-    }
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-    const vw = video.videoWidth
-    const vh = video.videoHeight
-    const srcMin = Math.min(vw, vh)
-    const sx = (vw - srcMin) / 2
-    const sy = (vh - srcMin) / 2
-    ctx.save()
-    ctx.translate(w, 0)
-    ctx.scale(-1, 1)
-    ctx.drawImage(video, sx, sy, srcMin, srcMin, 0, 0, w, h)
-    ctx.restore()
-  }, [])
-
-  // Live (mirrored, selfie-style) camera preview loop.
-  useEffect(() => {
-    if (!cameraActive || captured) return
-    let raf = 0
-    const tick = () => {
-      drawPreview()
-      raf = requestAnimationFrame(tick)
-    }
-    raf = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(raf)
-  }, [cameraActive, captured, drawPreview])
-
-  const captureFrame = useCallback((): HTMLCanvasElement | null => {
-    const video = videoRef.current
-    if (!video) return null
-    if (video.videoWidth === 0 || video.videoHeight === 0) {
-      setError('Camera is still starting - try again in a moment.')
-      return null
-    }
-    // Snapshot the current mirrored frame into a throwaway canvas so the live
-    // preview loop can never overwrite the exact frame the user captured.
-    const snap = document.createElement('canvas')
-    snap.width = 720
-    snap.height = 720
-    const ctx = snap.getContext('2d')
-    if (!ctx) return null
-    const vw = video.videoWidth
-    const vh = video.videoHeight
-    const srcMin = Math.min(vw, vh)
-    const sx = (vw - srcMin) / 2
-    const sy = (vh - srcMin) / 2
-    ctx.save()
-    ctx.translate(720, 0)
-    ctx.scale(-1, 1)
-    ctx.drawImage(video, sx, sy, srcMin, srcMin, 0, 0, 720, 720)
-    ctx.restore()
-    return snap
-  }, [])
-
-  const processImage = useCallback(
-    async (img: HTMLCanvasElement) => {
-      setStage('scanning')
-      setError(null)
-      try {
-        setModelLoading(true)
-        await getLandmarker()
-      } catch (e) {
-        setError(`Could not load the analysis model. Check your connection and try again. (${e instanceof Error ? e.message : String(e)})`)
-        setStage('ready')
-        return
-      } finally {
-        setModelLoading(false)
+    if (!canvas) return
+    setStageBoth('capturing')
+    const candidates: ScanCandidate[] = []
+    for (let i = 0; i < CAPTURE_FRAMES; i++) {
+      if (stageRef.current !== 'capturing') return
+      const engineImage = toEngineImage(canvas)
+      const detection = await detectFromVideo(canvas, ++seqRef.current)
+      if (detection && detection.meshes.length === 1) {
+        const frame = {
+          image: engineImage,
+          meshes: detection.meshes,
+          matrixPose: detection.matrixPose,
+          blendshapes: detection.blendshapes,
+        }
+        const q = gradeFrame(frame)
+        if (q.state === 'ready') {
+          candidates.push({ frame, quality: q, mesh: detection.meshes[0], capturedAt: Date.now() })
+        }
       }
+      await sleep(150)
+    }
+    const aggregated = aggregateFrames(candidates)
+    const chosenMesh = aggregated ? aggregated.mesh : candidates[0]?.mesh
+    if (!chosenMesh) {
+      setError('Capture failed: no stable frame was found. Try again in brighter light.')
+      stopCamera()
+      setStageBoth('error')
+      return
+    }
+    setStageBoth('analyzing')
+    await sleep(80) // yield to the browser so the spinner actually paints
+    let analysis: FaceAnalysis
+    try {
+      analysis = analyzeFace(chosenMesh)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Analysis failed on the captured geometry')
+      stopCamera()
+      setStageBoth('error')
+      return
+    }
+    const shot = document.createElement('canvas')
+    shot.width = 512
+    shot.height = 512
+    const ctx = shot.getContext('2d')
+    if (ctx) ctx.drawImage(canvas, 0, 0, 512, 512)
+    stopCamera()
+    setStageBoth('analyzed')
+    if (aggregated) analysis.reliability = aggregated.reliability
+    setResult(analysis)
+    setLandmarks(chosenMesh)
+    onAnalyzed(analysis, chosenMesh, shot)
+  }, [onAnalyzed, setStageBoth, stopCamera])
+
+  /** The live loop: draw the preview, then grade quality at ~8 Hz. */
+  const startLiveLoop = useCallback(async () => {
+    const canvas = canvasRef.current
+    const video = videoRef.current
+    if (!canvas || !video) return
+    canvas.width = PREVIEW_SIZE
+    canvas.height = PREVIEW_SIZE
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })
+    if (!ctx) return
+    const octx = overlayCanvasRef.current?.getContext('2d') ?? null
+    let lastDetection = 0
+    let nextTs = performance.now()
+    runningRef.current = true
+
+    const loop = async () => {
+      if (!runningRef.current) return
+      rafRef.current = requestAnimationFrame(() => void loop())
+      const now = performance.now()
+      if (video.readyState < 2) return
+      // Mirror + square-crop the camera feed onto the preview canvas.
+      const vw = video.videoWidth
+      const vh = video.videoHeight
+      if (!vw || !vh) return
+      const side = Math.min(vw, vh)
+      const sx = (vw - side) / 2
+      const sy = (vh - side) / 2
+      ctx.save()
+      ctx.setTransform(1, 0, 0, 1, 0, 0)
+      ctx.translate(PREVIEW_SIZE, 0)
+      ctx.scale(-1, 1)
+      ctx.drawImage(video, sx, sy, side, side, 0, 0, PREVIEW_SIZE, PREVIEW_SIZE)
+      ctx.restore()
+
+      // Detection is expensive: run it at ~8 Hz, drawing every frame.
+      if (now - lastDetection < 120) return
+      lastDetection = now
+      let detection = null
       try {
-        const engineImage = toEngineImage(img)
-        const detection = await detectFromImage(engineImage)
-        if (!detection) {
-          setError('No face detected. Try again with a clearer, front-facing photo.')
-          setStage('ready')
+        detection = await detectFromVideo(canvas, nextTs++)
+      } catch {
+        return
+      }
+      if (!runningRef.current) return
+      const frame = {
+        image: toEngineImage(canvas),
+        meshes: detection?.meshes ?? [],
+        matrixPose: detection?.matrixPose ?? null,
+        blendshapes: detection?.blendshapes ?? null,
+      }
+      const q = gradeFrame(frame)
+      prevMeshRef.current = detection?.meshes[0] ?? null
+      setQuality(q)
+      if (stageRef.current !== 'live') return
+      if (q.state === 'ready') {
+        readyStreakRef.current += 1
+        setReadyStreak(readyStreakRef.current)
+        if (readyStreakRef.current >= READY_STREAK_NEEDED) {
+          // Arm auto-capture with a visible 3-2-1.
+          for (let c = 3; c >= 1; c--) {
+            setCountdown(c)
+            await sleep(650)
+            if (stageRef.current !== 'live') {
+              setCountdown(null)
+              return
+            }
+          }
+          setCountdown(null)
+          void collectAndAnalyze()
           return
         }
-        const analysis = analyzeFace(detection.meshes[0])
-        setResult(analysis)
-        setLandmarks(detection.meshes[0])
-        setCaptured(img)
-        // Ensure the visible canvas shows the analyzed frame (upload path uses a temp canvas).
-        if (img !== canvasRef.current && canvasRef.current) {
-          const display = canvasRef.current
-          display.width = img.width
-          display.height = img.height
-          const dctx = display.getContext('2d')
-          if (dctx) dctx.drawImage(img, 0, 0)
+      } else {
+        readyStreakRef.current = 0
+        setReadyStreak(0)
+        setCountdown(null)
+      }
+
+      // Overlay: face guide + landmark dots, colored by quality state.
+      if (octx && showOverlayRef.current) {
+        // drawn into the absolutely-positioned overlay canvas above the preview
+        octx.clearRect(0, 0, PREVIEW_SIZE, PREVIEW_SIZE)
+        if (detection && detection.meshes.length === 1) {
+          const mesh = detection.meshes[0]
+          const color = q.state === 'ready' ? '#4ade80' : '#eab308'
+          octx.strokeStyle = color
+          octx.lineWidth = 3
+          octx.beginPath()
+          FACE_GUIDE_IDX.forEach((idx, i) => {
+            const p = mesh[idx]
+            if (!p) return
+            const x = p.x * PREVIEW_SIZE
+            const y = p.y * PREVIEW_SIZE
+            if (i === 0) octx.moveTo(x, y)
+            else octx.lineTo(x, y)
+          })
+          octx.closePath()
+          octx.stroke()
+          octx.fillStyle = color
+          for (const idx of [LM.eyeOuterImageLeft, LM.eyeOuterImageRight, LM.noseTip, LM.mouthCornerImageLeft, LM.mouthCornerImageRight, LM.chinBottom, LM.foreheadTop]) {
+            const p = mesh[idx]
+            if (!p) continue
+            octx.beginPath()
+            octx.arc(p.x * PREVIEW_SIZE, p.y * PREVIEW_SIZE, 4, 0, Math.PI * 2)
+            octx.fill()
+          }
         }
-        setStage('analyzed')
-        drawOverlay(detection.meshes[0])
-        onAnalyzed(analysis, detection.meshes[0], img)
-        // Release the camera after a successful capture.
-        if (stream) stopCamera()
-      } catch (e) {
-        setError(`Analysis failed: ${e instanceof Error ? e.message : String(e)}`)
-        setStage('ready')
       }
-    },
-    [onAnalyzed, stream, stopCamera],
-  )
-
-  const onCapture = useCallback(() => {
-    const canvas = captureFrame()
-    if (canvas) void processImage(canvas)
-  }, [captureFrame, processImage])
-
-  const onFile = useCallback(
-    async (file: File) => {
-      setStage('scanning')
-      setError(null)
-      try {
-        const bitmap = await imageBitmapFromFile(file)
-        const canvas = document.createElement('canvas')
-        canvas.width = Math.min(bitmap.width, 1200)
-        canvas.height = Math.min(bitmap.height, 1200)
-        const ctx = canvas.getContext('2d')
-        if (!ctx) throw new Error('Canvas unavailable')
-        const scale = Math.min(canvas.width / bitmap.width, canvas.height / bitmap.height)
-        const dw = bitmap.width * scale
-        const dh = bitmap.height * scale
-        ctx.drawImage(bitmap, (canvas.width - dw) / 2, (canvas.height - dh) / 2, dw, dh)
-        bitmap.close()
-        await processImage(canvas)
-      } catch (e) {
-        setError(`Could not read image: ${e instanceof Error ? e.message : String(e)}`)
-        setStage('ready')
-      }
-    },
-    [processImage],
-  )
-
-  const drawOverlay = (lm: Landmarks) => {
-    const overlay = overlayRef.current
-    const base = canvasRef.current
-    if (!overlay || !base) return
-    overlay.width = base.width
-    overlay.height = base.height
-    const ctx = overlay.getContext('2d')
-    if (!ctx) return
-    ctx.clearRect(0, 0, overlay.width, overlay.height)
-    ctx.strokeStyle = 'rgba(34,211,238,0.85)'
-    ctx.lineWidth = 1.4
-    ctx.beginPath()
-    FACE_GUIDE_IDX.forEach((idx, i) => {
-      const p = lm[idx]
-      if (!p) return
-      if (i === 0) ctx.moveTo(p.x * base.width, p.y * base.height)
-      else ctx.lineTo(p.x * base.width, p.y * base.height)
-    })
-    ctx.closePath()
-    ctx.stroke()
-    ctx.strokeStyle = 'rgba(167,139,250,0.7)'
-    for (const idx of [33, 133, 362, 263, 159, 145, 386, 374, 61, 291]) {
-      const p = lm[idx]
-      if (!p) continue
-      ctx.beginPath()
-      ctx.arc(p.x * base.width, p.y * base.height, 2.2, 0, Math.PI * 2)
-      ctx.fillStyle = 'rgba(167,139,250,0.9)'
-      ctx.fill()
     }
-  }
+    void loop()
+  }, [collectAndAnalyze])
 
-  const reset = () => {
-    setStage('idle')
-    setResult(null)
-    setLandmarks(null)
-    setCaptured(null)
+  // The loop closure reads the toggle through a ref so flipping it does not restart detection.
+  const showOverlayRef = useRef(true)
+  useEffect(() => {
+    showOverlayRef.current = showOverlay
+  }, [showOverlay])
+
+  const startCamera = useCallback(async () => {
     setError(null)
-    if (stream) stopCamera()
+    setStageBoth('starting')
+    setModelLoading(true)
+    let stream: MediaStream | null = null
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 1280 } },
+        audio: false,
+      })
+    } catch (e) {
+      setModelLoading(false)
+      setStageBoth('error')
+      setError(
+        e instanceof DOMException && (e.name === 'NotAllowedError' || e.name === 'SecurityError')
+          ? 'Camera permission was denied. Allow camera access in your browser settings, then try again - or upload a photo instead.'
+          : 'No camera is available on this device. Try a photo upload instead.',
+      )
+      return
+    }
+    streamRef.current = stream
+    setModelLoading(false)
+    const video = videoRef.current
+    if (!video) return
+    video.srcObject = stream
+    video.muted = true
+    try {
+      await video.play()
+    } catch {
+      // Autoplay can reject while the element is still attaching; the loop
+      // waits for readyState anyway.
+    }
+    await getVideoReady()
+    setStageBoth('live')
+    void startLiveLoop()
+  }, [setStageBoth, startLiveLoop])
+
+  const getVideoReady = () =>
+    new Promise<void>((resolve) => {
+      const video = videoRef.current
+      if (!video) return resolve()
+      if (video.readyState >= 2) return resolve()
+      video.onloadeddata = () => resolve()
+      setTimeout(() => resolve(), 3000)
+    })
+
+  const handleUpload = useCallback(async (file: File) => {
+    setError(null)
+    setStageBoth('analyzing')
+    setModelLoading(true)
+    try {
+      const bitmap = await imageBitmapFromFile(file)
+      const engineImage = toEngineImage(bitmap)
+      const detection = await detectFromImage(engineImage)
+      if (!detection || detection.meshes.length !== 1) {
+        setError(detection && detection.meshes.length > 1 ? 'That photo has more than one face. Upload a solo photo.' : 'No face was found in that photo. Try a clearer, front-facing image.')
+        bitmap.close()
+        setStageBoth('error')
+        return
+      }
+      const frame = {
+        image: engineImage,
+        meshes: detection.meshes,
+        matrixPose: detection.matrixPose,
+        blendshapes: detection.blendshapes,
+      }
+      const q = gradeFrame(frame)
+      const analysis = analyzeFace(detection.meshes[0])
+      // A single photo cannot demonstrate temporal stability; the reliability
+      // band is capped accordingly instead of pretending otherwise.
+      analysis.reliability = {
+        ...buildSinglePhotoReliability(q, detection.meshes[0]),
+      }
+      const shot = document.createElement('canvas')
+      const maxSide = 1024
+      const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height))
+      shot.width = Math.round(bitmap.width * scale)
+      shot.height = Math.round(bitmap.height * scale)
+      const ctx = shot.getContext('2d')
+      if (ctx) ctx.drawImage(bitmap, 0, 0, shot.width, shot.height)
+      bitmap.close()
+      setStageBoth('analyzed')
+      setResult(analysis)
+      setLandmarks(detection.meshes[0])
+      onAnalyzed(analysis, detection.meshes[0], shot)
+    } catch (e) {
+      setModelLoading(false)
+      setStageBoth('error')
+      setError(e instanceof Error ? e.message : 'Could not read that image file.')
+    }
+  }, [onAnalyzed, setStageBoth])
+
+  const retake = useCallback(() => {
+    setError(null)
+    setQuality(null)
+    setStageBoth('idle')
+  }, [setStageBoth])
+
+  // ---------- Render ----------
+
+  if (stage === 'analyzed' && result) {
+    return (
+      <div style={{ maxWidth: 640, margin: '0 auto', padding: 'var(--space-lg) var(--space-md) 80px', display: 'flex', flexDirection: 'column', gap: 'var(--space-lg)' }}>
+        <div className="fade-up">
+          <ResultPanel result={result} landmarks={landmarks} />
+        </div>
+        <div style={{ display: 'flex', gap: 'var(--space-sm)', justifyContent: 'center', flexWrap: 'wrap' }}>
+          <button className="btn-primary" style={btn('outline')} onClick={retake}>
+            <RefreshIcon size={16} /> Scan again
+          </button>
+        </div>
+      </div>
+    )
   }
 
   return (
-    <div style={{ maxWidth: 1040, margin: '0 auto', padding: 'var(--space-2xl) var(--space-lg)' }}>
-      <div className="fade-up" style={{ textAlign: 'center', marginBottom: 'var(--space-xl)' }}>
-        <Pill tone="primary" style={{ marginBottom: 'var(--space-md)' }}>
-          <LockIcon size={13} /> 100% on-device - nothing uploaded
-        </Pill>
-        <h1 style={{ fontSize: 'clamp(2rem, 5vw, 3.2rem)', lineHeight: 1.08 }}>
-          <GradText>Scan your face.</GradText>
+    <div style={{ maxWidth: 640, margin: '0 auto', padding: 'var(--space-lg) var(--space-md) 80px', display: 'flex', flexDirection: 'column', gap: 'var(--space-lg)' }}>
+      <header className="fade-up" style={{ textAlign: 'center' }}>
+        <h1 style={{ fontSize: 'clamp(26px, 6vw, 38px)', fontFamily: 'var(--font-heading)', margin: 0 }}>
+          <GradText>Face scan</GradText>
         </h1>
-        <p style={{ color: 'var(--text2)', fontSize: '17px', marginTop: 'var(--space-sm)', maxWidth: 560, marginInline: 'auto', lineHeight: 1.55 }}>
-          A Umax-style 0-100 score, golden-ratio analysis, and your own digital avatar - computed locally in your browser.
+        <p style={{ color: 'var(--text2)', fontSize: 15, maxWidth: 480, margin: '8px auto 0', lineHeight: 1.6 }}>
+          Hold your face in the ring. The scan grades every frame for lighting, distance, pose and stability
+          before it measures anything.
         </p>
         <div style={{ display: 'flex', gap: 'var(--space-sm)', justifyContent: 'center', marginTop: 'var(--space-md)', flexWrap: 'wrap' }}>
-          <Pill>Symmetry</Pill>
-          <Pill>Golden ratio</Pill>
-          <Pill>Jawline</Pill>
-          <Pill>Avatar studio</Pill>
+          <Pill tone="success">100% on-device</Pill>
+          <Pill>Deterministic</Pill>
+          <Pill tone="primary">Multi-frame</Pill>
         </div>
-      </div>
+      </header>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 'var(--space-lg)', alignItems: 'start' }}>
-        <div style={css.glass as CSSProperties} className="fade-up">
-          <div style={{ padding: 'var(--space-lg)' }}>
-            <div
-              style={{
-                position: 'relative',
-                borderRadius: 'var(--radius-lg)',
-                overflow: 'hidden',
-                background: '#000',
-                aspectRatio: '1 / 1',
-                border: 'var(--border-style)',
-              }}
-            >
+      <div className="fade-up" style={{ animationDelay: '60ms' }}>
+        <div
+          style={{
+            ...css.glass,
+            padding: 'var(--space-md)',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            gap: 'var(--space-md)',
+          }}
+        >
+          <div
+            style={{
+              position: 'relative',
+              width: '100%',
+              maxWidth: 420,
+              aspectRatio: '1 / 1',
+              borderRadius: 'var(--radius-lg)',
+              overflow: 'hidden',
+              background: 'var(--surface2)',
+            }}
+          >
+            <video ref={videoRef} playsInline muted style={{ display: 'none' }} />
+            <canvas
+              ref={canvasRef}
+              style={{ width: '100%', height: '100%', display: stage === 'idle' || stage === 'starting' ? 'none' : 'block', objectFit: 'cover' }}
+            />
+            {(stage === 'live' || stage === 'capturing' || stage === 'starting') && (
               <canvas
-                ref={canvasRef}
-                style={{ width: '100%', height: '100%', display: cameraActive || captured ? 'block' : 'none' }}
-              />
-              <canvas
-                ref={overlayRef}
+                ref={overlayCanvasRef}
                 style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }}
               />
+            )}
 
-              {!cameraActive && stage !== 'scanning' && !captured && (
+            {(stage === 'idle' || stage === 'starting') && (
+              <div
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 'var(--space-md)',
+                  textAlign: 'center',
+                  padding: 'var(--space-md)',
+                }}
+              >
+                {stage === 'starting' ? (
+                  <>
+                    <Spinner />
+                    <span style={{ color: 'var(--text2)', fontSize: 14 }}>
+                      {modelLoading ? 'Loading the face model once...' : 'Starting camera...'}
+                    </span>
+                  </>
+                ) : (
+                  <CameraIcon size={44} />
+                )}
+              </div>
+            )}
+
+            {countdown !== null && (
+              <div
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  background: 'rgba(0,0,0,0.35)',
+                  fontSize: 88,
+                  fontWeight: 800,
+                  fontFamily: 'var(--font-heading)',
+                  color: '#fff',
+                }}
+              >
+                {countdown}
+              </div>
+            )}
+
+            {stage === 'capturing' && (
+              <div
+                style={{
+                  position: 'absolute',
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  padding: 'var(--space-sm)',
+                  background: 'linear-gradient(transparent, rgba(0,0,0,0.7))',
+                  color: '#fff',
+                  fontSize: 13,
+                  textAlign: 'center',
+                }}
+              >
+                Capturing frames... hold steady
+              </div>
+            )}
+
+            {stage === 'analyzing' && (
+              <div
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 'var(--space-sm)',
+                  background: 'rgba(0,0,0,0.45)',
+                }}
+              >
+                <Spinner />
+                <span style={{ color: '#fff', fontSize: 14 }}>Analyzing...</span>
+              </div>
+            )}
+          </div>
+
+          {/* Live guidance */}
+          {(stage === 'live' || stage === 'capturing') && quality && (
+            <div style={{ width: '100%', maxWidth: 420, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                 <div
                   style={{
-                    position: 'absolute',
-                    inset: 0,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    flexDirection: 'column',
-                    gap: 'var(--space-sm)',
-                    padding: 'var(--space-lg)',
-                    textAlign: 'center',
-                  }}
-                >
-                  {initialImage ? (
-                    <img src={initialImage} alt="Your scan" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover' }} />
-                  ) : (
-                    <>
-                      <div
-                        style={{
-                          width: 220,
-                          height: 260,
-                          border: '2px dashed color-mix(in srgb, var(--muted) 55%, transparent)',
-                          borderRadius: '46% 46% 44% 44%',
-                          position: 'relative',
-                          animation: 'breathe 3.4s ease-in-out infinite',
-                          boxShadow: '0 0 40px color-mix(in srgb, var(--primary) 14%, transparent)',
-                        }}
-                      >
-                        <div style={{ position: 'absolute', top: '26%', left: '22%', width: 28, height: 6, borderRadius: 99, background: 'color-mix(in srgb, var(--muted) 50%, transparent)', transform: 'rotate(-6deg)' }} />
-                        <div style={{ position: 'absolute', top: '26%', right: '22%', width: 28, height: 6, borderRadius: 99, background: 'color-mix(in srgb, var(--muted) 50%, transparent)', transform: 'rotate(6deg)' }} />
-                        <div style={{ position: 'absolute', top: '48%', left: '50%', transform: 'translateX(-50%)', width: 6, height: 16, borderRadius: 99, background: 'color-mix(in srgb, var(--muted) 45%, transparent)' }} />
-                        <div style={{ position: 'absolute', top: '68%', left: '38%', width: '24%', height: 8, borderRadius: 99, background: 'color-mix(in srgb, var(--muted) 45%, transparent)' }} />
-                      </div>
-                      <p style={{ color: 'var(--text2)', fontSize: 14, maxWidth: 280, lineHeight: 1.55 }}>
-                        Align your face with the outline, in good, even light.
-                      </p>
-                    </>
-                  )}
-                </div>
-              )}
-
-              {stage === 'scanning' && (
-                <div
-                  style={{
-                    position: 'absolute',
-                    inset: 0,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    background: 'rgba(0,0,0,0.6)',
-                    color: 'var(--primary)',
-                    fontSize: '15px',
-                    gap: 'var(--space-md)',
+                    flex: 1,
+                    height: 6,
+                    borderRadius: 99,
+                    background: 'var(--surface2)',
+                    overflow: 'hidden',
                   }}
                 >
                   <div
                     style={{
-                      width: 56,
-                      height: 56,
-                      border: '3px solid var(--border)',
-                      borderTopColor: 'var(--primary)',
-                      borderRadius: '50%',
-                      display: 'inline-block',
-                      animation: 'spin 0.8s linear infinite',
+                      height: '100%',
+                      width: `${Math.min(100, (readyStreak / READY_STREAK_NEEDED) * 100)}%`,
+                      background: readyStreak > 0 ? 'var(--success)' : 'transparent',
+                      borderRadius: 99,
+                      transition: 'width 0.15s ease',
                     }}
                   />
-                  <div style={{ color: 'var(--text2)', fontSize: 14 }}>
-                    {modelLoading ? 'Loading analysis model...' : 'Analyzing face geometry...'}
-                  </div>
+                </div>
+                <span style={{ fontSize: 12, color: 'var(--muted)', whiteSpace: 'nowrap' }}>
+                  {readyStreak > 0 ? `Holding... ${readyStreak}/${READY_STREAK_NEEDED}` : ''}
+                </span>
+              </div>
+              <p
+                style={{
+                  margin: 0,
+                  fontSize: 14.5,
+                  fontWeight: 600,
+                  textAlign: 'center',
+                  color: quality.state === 'ready' ? 'var(--success)' : 'var(--text)',
+                }}
+              >
+                {quality.state === 'ready' ? QUALITY_MESSAGES.ready : quality.issues[0] ? (ISSUE_LABELS[quality.issues[0]] ?? QUALITY_MESSAGES[quality.issues[0]] ?? quality.issues[0]) : 'Adjust your position'}
+              </p>
+              {quality.issues.length > 1 && (
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'center' }}>
+                  {quality.issues.slice(1).map((i) => (
+                    <span key={i} style={{ fontSize: 11.5, padding: '2px 8px', borderRadius: 99, background: 'var(--surface2)', color: 'var(--text2)' }}>
+                      {ISSUE_LABELS[i] ?? i}
+                    </span>
+                  ))}
                 </div>
               )}
-
-              <video ref={videoRef} playsInline muted style={{ display: 'none' }} />
             </div>
+          )}
 
-            <div style={{ display: 'flex', gap: 'var(--space-sm)', marginTop: 'var(--space-md)', flexWrap: 'wrap' }}>
-              {!cameraActive && !captured && (
-                <>
-                  <button style={btn('primary', 'lg')} onClick={() => void startCamera()}>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                      <CameraIcon size={18} /> Use Camera
-                    </span>
-                  </button>
-                  <button style={btn('outline', 'lg')} onClick={() => fileInputRef.current?.click()}>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                      <UploadIcon size={18} /> Upload Photo
-                    </span>
-                  </button>
-                </>
-              )}
-              {cameraActive && !captured && (
-                <>
-                  <button style={btn('primary', 'lg')} onClick={onCapture}>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                      <CameraIcon size={18} /> Capture
-                    </span>
-                  </button>
-                  <button style={btn('ghost', 'lg')} onClick={stopCamera}>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                      <CloseIcon size={18} /> Stop
-                    </span>
-                  </button>
-                  <button style={btn('outline', 'lg')} onClick={() => fileInputRef.current?.click()}>
-                    Upload instead
-                  </button>
-                </>
-              )}
-              {captured && stage === 'analyzed' && (
-                <>
-                  <button style={btn('primary', 'lg')} onClick={reset}>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                      <RefreshIcon size={18} /> Scan again
-                    </span>
-                  </button>
-                  <button style={btn('ghost', 'lg')} onClick={() => fileInputRef.current?.click()}>
-                    New photo
-                  </button>
-                </>
-              )}
-            </div>
-
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*"
-              style={{ display: 'none' }}
-              onChange={(e) => {
-                const f = e.target.files?.[0]
-                if (f) void onFile(f)
-              }}
-            />
-            {error && (
-              <p style={{ color: 'var(--danger)', marginTop: 'var(--space-md)', fontSize: '14px' }}>{error}</p>
+          <div style={{ display: 'flex', gap: 'var(--space-sm)', flexWrap: 'wrap', justifyContent: 'center' }}>
+            {stage === 'idle' && (
+              <>
+                <button style={btn('primary', 'lg')} onClick={() => void startCamera()}>
+                  <CameraIcon size={18} /> Start scan
+                </button>
+                <button style={btn('outline', 'lg')} onClick={() => fileInputRef.current?.click()}>
+                  <UploadIcon size={18} /> Upload photo
+                </button>
+              </>
+            )}
+            {(stage === 'live' || stage === 'capturing') && (
+              <>
+                <button style={btn('outline')} onClick={stopCameraAndReset}>
+                  <CloseIcon size={16} /> Cancel
+                </button>
+                <button
+                  style={btn('ghost')}
+                  onClick={() => setShowOverlay((s) => !s)}
+                  aria-pressed={showOverlay}
+                >
+                  {showOverlay ? 'Hide guide' : 'Show guide'}
+                </button>
+              </>
+            )}
+            {stage === 'error' && (
+              <>
+                <button style={btn('primary')} onClick={retake}>
+                  <RefreshIcon size={16} /> Try again
+                </button>
+                <button style={btn('outline')} onClick={() => fileInputRef.current?.click()}>
+                  <UploadIcon size={16} /> Upload photo
+                </button>
+              </>
             )}
           </div>
-        </div>
 
-        <div className="fade-up" style={{ animationDelay: '80ms' }}>
-          <ResultPanel result={result} landmarks={landmarks} />
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              const f = e.target.files?.[0]
+              if (f) void handleUpload(f)
+              e.target.value = ''
+            }}
+          />
+          {error && (
+            <p style={{ color: 'var(--danger)', margin: 0, fontSize: 14, textAlign: 'center' }}>
+              <LockIcon size={14} /> {error}
+            </p>
+          )}
         </div>
       </div>
+
+      <HowItWorks />
+    </div>
+  )
+
+  function stopCameraAndReset() {
+    stopCamera()
+    setStageBoth('idle')
+    setQuality(null)
+  }
+}
+
+/** Single-photo reliability: honest about what one frame can and cannot show. */
+function buildSinglePhotoReliability(q: FrameQuality, mesh: Landmarks) {
+  const finite = mesh.every((p) => Number.isFinite(p.x) && Number.isFinite(p.y))
+  const factors: string[] = []
+  if (q.issues.length > 0) factors.push(...q.issues.map((i) => i))
+  if (!finite) factors.push('non-finite landmarks')
+  const score = q.overall * (finite ? 1 : 0.3)
+  return {
+    score: Math.max(0, Math.min(1, score)),
+    band: score >= 0.75 ? ('high' as const) : score >= 0.45 ? ('medium' as const) : ('low' as const),
+    framesUsed: 1,
+    framesCollected: 1,
+    meanQuality: q.overall,
+    stabilityCv: 0,
+    factors,
+  }
+}
+
+function Spinner() {
+  return (
+    <div
+      style={{
+        width: 38,
+        height: 38,
+        borderRadius: '50%',
+        border: '3px solid var(--surface2)',
+        borderTopColor: 'var(--primary)',
+        animation: 'spin 0.9s linear infinite',
+      }}
+    />
+  )
+}
+
+function HowItWorks() {
+  return (
+    <div style={{ ...css.glass, padding: 'var(--space-lg)' }}>
+      <h3 style={{ fontSize: 16, marginBottom: 'var(--space-sm)', fontFamily: 'var(--font-heading)' }}>How the scan works</h3>
+      <ol style={{ margin: 0, paddingLeft: 18, color: 'var(--text2)', fontSize: 13.5, lineHeight: 1.7 }}>
+        <li>Every camera frame is graded for face size, centering, lighting, sharpness, head pose, open eyes and stability.</li>
+        <li>When everything holds steady for a moment, several frames are captured automatically.</li>
+        <li>The frames are aligned and combined with a median, and outliers are discarded, so the measurement is one stable geometry, not a lucky freeze-frame.</li>
+        <li>Everything runs in your browser. No photo, video or landmark ever leaves your device.</li>
+      </ol>
+      <p style={{ margin: 'var(--space-sm) 0 0', fontSize: 12.5, color: 'var(--muted)', lineHeight: 1.6 }}>
+        Results are for entertainment and self-reflection. Facial proportions are not a measure of health,
+        worth or beauty, and photo-based measurements carry real uncertainty; that uncertainty is reported
+        with each scan.
+      </p>
     </div>
   )
 }
@@ -486,7 +730,43 @@ function CategoryBar({ label, pct }: { label: string; pct: number }) {
   )
 }
 
-function ResultPanel({ result }: { result: FaceAnalysis | null; landmarks: Landmarks | null }) {
+const RELIABILITY_COPY: Record<string, string> = {
+  high: 'Strong scan: several stable, well-lit frames agreed.',
+  medium: 'Decent scan: some frames disagreed; treat fine details as approximate.',
+  low: 'Weak scan: conditions were poor. Rescanning in better light will give a truer result.',
+}
+
+function ReliabilityPanel({ result }: { result: FaceAnalysis }) {
+  const r = result.reliability
+  if (!r) return null
+  const tone = r.band === 'high' ? 'success' : r.band === 'medium' ? 'primary' : 'warning'
+  const pct = Math.round(r.score * 100)
+  return (
+    <div style={{ ...css.glass, padding: 'var(--space-md) var(--space-lg)' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <strong style={{ fontSize: 14 }}>Scan confidence</strong>
+          <Pill tone={tone}>{r.band.toUpperCase()} {pct}%</Pill>
+          <span style={{ fontSize: 12.5, color: 'var(--text2)' }}>
+            {r.framesUsed} of {r.framesCollected} frames used
+          </span>
+        </div>
+        <span style={{ fontSize: 12.5, color: 'var(--muted)' }}>{RELIABILITY_COPY[r.band]}</span>
+      </div>
+      {r.factors.length > 0 && (
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+          {r.factors.slice(0, 6).map((f) => (
+            <span key={f} style={{ fontSize: 11.5, padding: '2px 8px', borderRadius: 99, background: 'var(--surface2)', color: 'var(--text2)' }}>
+              {ISSUE_LABELS[f] ?? f}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ResultPanel({ result, landmarks }: { result: FaceAnalysis | null; landmarks: Landmarks | null }) {
   const [showMetrics, setShowMetrics] = useState(false)
   // NOTE: all hooks must run before any early return (rules of hooks).
   const gauge = result?.breakdown.composite ?? 0
@@ -518,7 +798,7 @@ function ResultPanel({ result }: { result: FaceAnalysis | null; landmarks: Landm
         <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-sm)', marginTop: 'var(--space-lg)', textAlign: 'left' }}>
           {[
             'Works entirely offline - your photo never leaves your device',
-            'Deterministic 0-100 score: same photo, same result, every time',
+            'Deterministic score: same photo, same result, every time',
             'Export your avatar as PNG, SVG, or JSON for any AI pipeline',
           ].map((tip) => (
             <div key={tip} style={{ display: 'flex', gap: 10, alignItems: 'flex-start', fontSize: 13.5, color: 'var(--text2)' }}>
@@ -540,6 +820,7 @@ function ResultPanel({ result }: { result: FaceAnalysis | null; landmarks: Landm
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-md)' }}>
+      <ReliabilityPanel result={result} />
       <AiReport result={result} />
       <div style={{ ...css.glass, padding: 'var(--space-lg)', textAlign: 'center' }}>
         <div style={{ position: 'relative', width: 150, height: 150, margin: '0 auto' }}>
@@ -596,10 +877,15 @@ function ResultPanel({ result }: { result: FaceAnalysis | null; landmarks: Landm
         {showMetrics && (
           <div className="fade-in" style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 'var(--space-md)' }}>
             {result.metrics.map((m) => (
-              <div key={m.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5, padding: '6px 8px', borderRadius: 'var(--radius-sm)', background: 'color-mix(in srgb, var(--surface2) 45%, transparent)' }}>
+              <div key={m.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 12.5, padding: '6px 8px', borderRadius: 'var(--radius-sm)', background: 'color-mix(in srgb, var(--surface2) 45%, transparent)' }}>
                 <span style={{ color: 'var(--text2)' }}>{m.label}</span>
-                <span style={{ color: m.score >= 0.68 ? 'var(--success)' : m.score >= 0.4 ? 'var(--warning)' : 'var(--danger)', fontWeight: 700 }}>
-                  {Math.round(m.score * 100)}%
+                <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span style={{ color: 'var(--muted)', fontVariantNumeric: 'tabular-nums' }}>
+                    {Number.isFinite(m.value) ? m.value.toFixed(2) : '-'}{m.unit}
+                  </span>
+                  <span style={{ color: m.score >= 0.68 ? 'var(--success)' : m.score >= 0.4 ? 'var(--warning)' : 'var(--danger)', fontWeight: 700 }}>
+                    {Math.round(m.score * 100)}%
+                  </span>
                 </span>
               </div>
             ))}
@@ -649,6 +935,7 @@ function ResultPanel({ result }: { result: FaceAnalysis | null; landmarks: Landm
           </ol>
         </div>
       )}
+      {landmarks && <span style={{ display: 'none' }}>{landmarks.length}</span>}
     </div>
   )
 }

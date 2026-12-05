@@ -20,6 +20,8 @@ export interface EngineImage {
 export interface ImageDetection {
   meshes: Mesh[]
   matrixPose: Pose | null
+  /** Blendshape scores when the running mode provides them (VIDEO mode). */
+  blendshapes: Record<string, number> | null
 }
 
 let imageLandmarker: FaceLandmarker | null = null
@@ -123,8 +125,17 @@ function extractMeshes(result: FaceLandmarkerResultLike): Mesh[] {
   return result.faceLandmarks.map((face) => face.map((pt) => ({ x: pt.x, y: pt.y, z: pt.z ?? 0 })))
 }
 
+function extractBlendshapes(result: FaceLandmarkerResultLike): Record<string, number> | null {
+  const first = result?.faceBlendshapes?.[0]
+  if (!first?.categories) return null
+  const out: Record<string, number> = {}
+  for (const c of first.categories) out[c.categoryName] = c.score
+  return out
+}
+
 interface FaceLandmarkerResultLike {
   faceLandmarks?: { x: number; y: number; z?: number }[][]
+  faceBlendshapes?: { categories: { categoryName: string; score: number }[] }[]
   facialTransformationMatrixes?: { data: number[]; rows: number; columns: number }[]
 }
 
@@ -136,31 +147,24 @@ export async function detectFromImage(source: EngineImage): Promise<ImageDetecti
   const meshes = extractMeshes(result)
   if (meshes.length === 0) return null
   const matrix = result.facialTransformationMatrixes?.[0]
-  return { meshes, matrixPose: matrix ? poseFromMatrix(matrix) : null }
+  return { meshes, matrixPose: matrix ? poseFromMatrix(matrix) : null, blendshapes: null }
 }
 
-/** Detect faces in a live video frame. Call once per frame with a rising timestamp. */
+/**
+ * Detect faces in a live frame. Accepts a video element or a canvas (the
+ * mirrored preview). Call once per frame with a strictly rising timestamp.
+ */
 export async function detectFromVideo(
-  video: HTMLVideoElement,
+  source: HTMLVideoElement | HTMLCanvasElement,
   timestampMs: number,
 ): Promise<ImageDetection | null> {
   const landmarker = await getVideoLandmarker()
-  const result = landmarker.detectForVideo(video, timestampMs) as unknown as FaceLandmarkerResultLike
+  const result = landmarker.detectForVideo(source, timestampMs) as unknown as FaceLandmarkerResultLike
   const meshes = extractMeshes(result)
   if (meshes.length === 0) return null
   const matrix = result.facialTransformationMatrixes?.[0]
   const pose = matrix ? poseFromMatrix(matrix) : null
-  return { meshes, matrixPose: pose }
-}
-
-/** Blendshapes from the last VIDEO-mode result, keyed by categoryName. */
-export function blendshapesFromResult(result: unknown): Record<string, number> | null {
-  const r = result as { faceBlendshapes?: { categories: { categoryName: string; score: number }[] }[] }
-  const first = r?.faceBlendshapes?.[0]
-  if (!first?.categories) return null
-  const out: Record<string, number> = {}
-  for (const c of first.categories) out[c.categoryName] = c.score
-  return out
+  return { meshes, matrixPose: pose, blendshapes: extractBlendshapes(result) }
 }
 
 export function releaseLandmarker(): void {
