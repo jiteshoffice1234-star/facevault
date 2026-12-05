@@ -44,11 +44,6 @@ export function slopeAngleDeg(a: Pt | Pt2D, b: Pt | Pt2D): number {
   return (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI
 }
 
-export function symmetryError(pair: [Pt, Pt], axis: { x: number; y: number }): number {
-  const reflected = { x: 2 * axis.x - pair[0].x, y: pair[0].y }
-  return dist2d(reflected, pair[1])
-}
-
 export function clamp01(n: number): number {
   return Math.max(0, Math.min(1, n))
 }
@@ -59,6 +54,7 @@ export function inverseLerp(value: number, lo: number, hi: number): number {
 }
 
 export function scoreFromRange(value: number, ideal: number, tolerance: number): number {
+  if (!(tolerance > 0)) return value === ideal ? 1 : 0
   const diff = Math.abs(value - ideal) / tolerance
   return clamp01(1 - diff)
 }

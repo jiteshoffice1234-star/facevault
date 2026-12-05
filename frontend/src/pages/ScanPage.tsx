@@ -161,9 +161,9 @@ export default function ScanPage({ onAnalyzed, initialAnalysis, initialLandmarks
           setStage('ready')
           return
         }
-        const analysis = analyzeFace(detection.landmarks)
+        const analysis = analyzeFace(detection.meshes[0])
         setResult(analysis)
-        setLandmarks(detection.landmarks)
+        setLandmarks(detection.meshes[0])
         setCaptured(img)
         // Ensure the visible canvas shows the analyzed frame (upload path uses a temp canvas).
         if (img !== canvasRef.current && canvasRef.current) {
@@ -174,8 +174,8 @@ export default function ScanPage({ onAnalyzed, initialAnalysis, initialLandmarks
           if (dctx) dctx.drawImage(img, 0, 0)
         }
         setStage('analyzed')
-        drawOverlay(detection.landmarks)
-        onAnalyzed(analysis, detection.landmarks, img)
+        drawOverlay(detection.meshes[0])
+        onAnalyzed(analysis, detection.meshes[0], img)
         // Release the camera after a successful capture.
         if (stream) stopCamera()
       } catch (e) {

@@ -1,7 +1,14 @@
+/**
+ * Full facial analysis from one mesh: measurements -> scores -> advice.
+ * The mesh is roll-corrected here so every measurement sees a level face.
+ */
 import type { Landmarks } from './geometry'
+import { alignRoll } from './pose'
 import { computeMetrics, measure, scoreBreakdown, generateAdvice } from './metrics'
 import type { ScoreBreakdown, AdviceItem, Metric } from './metrics'
 import { adviceFor } from './advice'
+import type { Reliability } from './scan'
+import { LM } from './landmarks'
 
 export interface FaceAnalysis {
   metrics: Metric[]
@@ -9,14 +16,16 @@ export interface FaceAnalysis {
   advice: AdviceItem[]
   faceShape: string
   genderGuess: string
+  /** Present when the scan pipeline estimated confidence in the geometry. */
+  reliability?: Reliability
 }
 
-const LEFT_JAW = 234
-const RIGHT_JAW = 454
-const TOP = 10
-const CHIN = 152
-const CHEEK_LEFT = 50
-const CHEEK_RIGHT = 280
+const LEFT_JAW = LM.jawEdgeImageLeft
+const RIGHT_JAW = LM.jawEdgeImageRight
+const TOP = LM.foreheadTop
+const CHIN = LM.chinBottom
+const CHEEK_LEFT = LM.cheekImageLeft
+const CHEEK_RIGHT = LM.cheekImageRight
 
 export function classifyFaceShape(lm: Landmarks): string {
   if (!lm || lm.length < 478) return 'unknown'
@@ -35,7 +44,8 @@ export function classifyFaceShape(lm: Landmarks): string {
   return 'Diamond'
 }
 
-export function analyzeFace(lm: Landmarks): FaceAnalysis {
+export function analyzeFace(lmInput: Landmarks): FaceAnalysis {
+  const lm = alignRoll(lmInput)
   const raw = measure(lm)
   if (!raw) throw new Error('Could not measure landmarks')
   const metrics = computeMetrics(raw)

@@ -1,58 +1,18 @@
-import type { Landmarks, Pt } from './geometry'
-import { dist2d, angleDeg, slopeAngleDeg, scoreFromRange } from './geometry'
+/**
+ * Facial geometry measurements and the scoring pipeline.
+ *
+ * Input meshes must already be roll-aligned (see pose.ts alignRoll) unless a
+ * caller explicitly works with raw landmarks. Measurements are normalized
+ * image-space distances; they are 2D approximations of 3D anatomy and the UI
+ * presents them as such.
+ */
+import { LM, MIRROR_PAIRS } from './landmarks'
+import type { Mesh, MeshPoint } from './landmarks'
+import { dist2d, angleDeg, scoreFromRange } from './geometry'
 
-export const IDX = {
-  upperLipCenter: 0,
-  noseTip: 1,
-  noseBase: 2,
-  glabella: 9,
-  foreheadTop: 10,
-  mouthOpenTop: 13,
-  mouthOpenBottom: 14,
-  lowerLipBottom: 17,
-  eyeLOuter: 33,
-  cheekL: 50,
-  noseAlaL: 49,
-  chinSideL: 58,
-  mouthCornerL: 61,
-  browInnerL: 70,
-  browOuterL: 107,
-  eyeLInner: 133,
-  eyeLLower: 145,
-  chinBottom: 152,
-  eyeLUpper: 159,  philtrumTop: 164,
-  noseBridge: 168,
-  jawL: 234,
-  browInnerR: 276,
-  noseAlaR: 279,
-  cheekR: 280,
-  chinSideR: 288,
-  mouthCornerR: 291,
-  browOuterR: 336,
-  eyeRInner: 362,
-  eyeROuter: 263,
-  eyeRLower: 374,
-  eyeRUpper: 386,
-  jawR: 454,
-  irisL: 468,
-  irisR: 473,
-} as const
+export type MeshPointAlias = MeshPoint
 
-/** Known mirror pairs (left index, right index) across the vertical facial axis. */
-const MIRROR_PAIRS: [number, number][] = [
-  [33, 263],
-  [133, 362],
-  [159, 386],
-  [145, 374],
-  [61, 291],
-  [50, 280],
-  [234, 454],
-  [70, 300],
-  [105, 334],
-  [49, 279],
-  [58, 288],
-]
-
+/** Raw distances/angles taken from one aligned mesh. */
 export interface RawMeasurements {
   faceWidth: number
   faceLength: number
@@ -80,45 +40,59 @@ export interface RawMeasurements {
   symmetryErrors: number[]
 }
 
-export function measure(lm: Landmarks): RawMeasurements | null {
+function finitePair(...values: number[]): boolean {
+  return values.every((v) => Number.isFinite(v))
+}
+
+export function measure(lm: Mesh): RawMeasurements | null {
   if (!lm || lm.length < 478) return null
-  const p = (i: number): Pt => lm[i]
-  const faceWidth = dist2d(p(IDX.jawL), p(IDX.jawR))
-  const faceLength = dist2d(p(IDX.foreheadTop), p(IDX.chinBottom))
-  if (faceWidth <= 0 || faceLength <= 0) return null
+  const p = (i: number): MeshPoint => lm[i]
+  if (!finitePair(p(LM.jawEdgeImageLeft).x, p(LM.jawEdgeImageRight).y, p(LM.chinBottom).y, p(LM.foreheadTop).y)) return null
 
-  const forehead = dist2d(p(IDX.foreheadTop), p(IDX.glabella))
-  const midface = dist2d(p(IDX.glabella), p(IDX.noseBase))
-  const lowerFace = dist2d(p(IDX.noseBase), p(IDX.chinBottom))
+  const faceWidth = dist2d(p(LM.jawEdgeImageLeft), p(LM.jawEdgeImageRight))
+  const faceLength = dist2d(p(LM.foreheadTop), p(LM.chinBottom))
+  if (!(faceWidth > 0) || !(faceLength > 0)) return null
 
-  const eyeWidth = (dist2d(p(IDX.eyeLOuter), p(IDX.eyeLInner)) + dist2d(p(IDX.eyeRInner), p(IDX.eyeROuter))) / 2
-  const interEyeInner = dist2d(p(IDX.eyeLInner), p(IDX.eyeRInner))
-  const interPupil = dist2d(p(IDX.irisL), p(IDX.irisR))
-  const eyeHeight = (dist2d(p(IDX.eyeLUpper), p(IDX.eyeLLower)) + dist2d(p(IDX.eyeRUpper), p(IDX.eyeRLower))) / 2
+  const forehead = dist2d(p(LM.foreheadTop), p(LM.glabella))
+  const midface = dist2d(p(LM.glabella), p(LM.noseBase))
+  const lowerFace = dist2d(p(LM.noseBase), p(LM.chinBottom))
 
-  const canthalTiltL = slopeAngleDeg(p(IDX.eyeLInner), p(IDX.eyeLOuter))
-  const canthalTiltR = slopeAngleDeg(p(IDX.eyeRInner), p(IDX.eyeROuter))
+  const eyeWidth = (dist2d(p(LM.eyeOuterImageLeft), p(LM.eyeInnerImageLeft)) + dist2d(p(LM.eyeInnerImageRight), p(LM.eyeOuterImageRight))) / 2
+  const interEyeInner = dist2d(p(LM.eyeInnerImageLeft), p(LM.eyeInnerImageRight))
+  const interPupil = dist2d(p(LM.irisImageLeft), p(LM.irisImageRight))
+  const eyeHeight = (dist2d(p(LM.eyeUpperImageLeft), p(LM.eyeLowerImageLeft)) + dist2d(p(LM.eyeUpperImageRight), p(LM.eyeLowerImageRight))) / 2
 
-  const noseWidth = dist2d(p(IDX.noseAlaL), p(IDX.noseAlaR))
-  const noseLength = dist2d(p(IDX.noseBridge), p(IDX.noseBase))
-  const mouthWidth = dist2d(p(IDX.mouthCornerL), p(IDX.mouthCornerR))
-  const lipUpper = dist2d(p(IDX.upperLipCenter), p(IDX.mouthOpenTop))
-  const lipLower = dist2d(p(IDX.mouthOpenBottom), p(IDX.lowerLipBottom))
-  const philtrumLen = dist2d(p(IDX.philtrumTop), p(IDX.upperLipCenter))
-  const chinLen = dist2d(p(IDX.lowerLipBottom), p(IDX.chinBottom))
-  const jawWidth = dist2d(p(IDX.jawL), p(IDX.jawR))
-  const cheekWidth = dist2d(p(IDX.cheekL), p(IDX.cheekR))
+  // Canthal tilt: positive when the outer corner sits HIGHER than the inner
+  // corner (y grows downward). |dx| keeps both eyes on one sign convention, so
+  // averaging L and R is meaningful (the previous implementation mixed signs).
+  const canthalTiltL = tiltDeg(p(LM.eyeInnerImageLeft), p(LM.eyeOuterImageLeft))
+  const canthalTiltR = tiltDeg(p(LM.eyeInnerImageRight), p(LM.eyeOuterImageRight))
 
-  const gonialAngleL = angleDeg(p(IDX.jawL), p(IDX.chinBottom), p(IDX.cheekL))
-  const gonialAngleR = angleDeg(p(IDX.jawR), p(IDX.chinBottom), p(IDX.cheekR))
-  const browHeight = (dist2d(p(IDX.browInnerL), p(IDX.eyeLUpper)) + dist2d(p(IDX.browInnerR), p(IDX.eyeRUpper))) / 2
+  const noseWidth = dist2d(p(LM.noseAlaImageLeft), p(LM.noseAlaImageRight))
+  const noseLength = dist2d(p(LM.noseBridge), p(LM.noseBase))
+  const mouthWidth = dist2d(p(LM.mouthCornerImageLeft), p(LM.mouthCornerImageRight))
+  const lipUpper = dist2d(p(LM.upperLipCenter), p(LM.mouthOpenTop))
+  const lipLower = dist2d(p(LM.mouthOpenBottom), p(LM.lowerLipBottom))
+  const philtrumLen = dist2d(p(LM.philtrumTop), p(LM.upperLipCenter))
+  const chinLen = dist2d(p(LM.lowerLipBottom), p(LM.chinBottom))
+  const jawWidth = dist2d(p(LM.jawEdgeImageLeft), p(LM.jawEdgeImageRight))
+  const cheekWidth = dist2d(p(LM.cheekImageLeft), p(LM.cheekImageRight))
 
-  const axisX = (p(IDX.jawL).x + p(IDX.jawR).x) / 2
+  const gonialAngleL = angleDeg(p(LM.jawEdgeImageLeft), p(LM.chinBottom), p(LM.cheekImageLeft))
+  const gonialAngleR = angleDeg(p(LM.jawEdgeImageRight), p(LM.chinBottom), p(LM.cheekImageRight))
+  // Brow gap measured from the inner brow point (canonical mirror of 70 is
+  // 300; 276 is a temple point and was a mapping error before).
+  const browHeight = (dist2d(p(LM.browInnerImageLeft), p(LM.eyeUpperImageLeft)) + dist2d(p(LM.browInnerImageRight), p(LM.eyeUpperImageRight))) / 2
+
+  // Symmetry across the vertical axis through the eye midpoint. The mesh is
+  // expected roll-aligned, so the axis is vertical here.
+  const axisX = (p(LM.irisImageLeft).x + p(LM.irisImageRight).x) / 2
+  const reference = interPupil > 0 ? interPupil : faceWidth
   const symmetryErrors = MIRROR_PAIRS.map(([li, ri]) => {
     const left = p(li)
     const right = p(ri)
     const reflected = { x: 2 * axisX - left.x, y: left.y }
-    return dist2d(reflected, right) / (interPupil > 0 ? interPupil : faceWidth)
+    return dist2d(reflected, right) / reference
   })
 
   return {
@@ -131,6 +105,14 @@ export function measure(lm: Landmarks): RawMeasurements | null {
   }
 }
 
+/** Outer-corner-above-inner tilt in degrees, sign-consistent across both eyes. */
+export function tiltDeg(inner: MeshPoint, outer: MeshPoint): number {
+  const dx = Math.abs(outer.x - inner.x)
+  if (dx === 0) return 0
+  // y grows downward: outer higher means inner.y > outer.y -> positive tilt.
+  return (Math.atan2(inner.y - outer.y, dx) * 180) / Math.PI
+}
+
 export interface Metric {
   id: string
   label: string
@@ -139,13 +121,17 @@ export interface Metric {
   ideal: number
   tolerance: number
   score: number
-  weight: number
   unit: string
   hint: string
 }
 
 export type CategoryId = 'symmetry' | 'thirds' | 'goldenRatio' | 'jawline' | 'cheekbones' | 'eyes' | 'lips' | 'nose' | 'chin'
 
+/**
+ * Category weights sum to 100. Category scores are the unweighted mean of
+ * their metrics; the composite is the weighted mean over categories that have
+ * data (see scoreBreakdown.coverage).
+ */
 export const CATEGORY_WEIGHTS: Record<CategoryId, number> = {
   symmetry: 20,
   thirds: 15,
@@ -158,12 +144,28 @@ export const CATEGORY_WEIGHTS: Record<CategoryId, number> = {
   chin: 4,
 }
 
+export const CATEGORY_LABELS: Record<CategoryId, string> = {
+  symmetry: 'Symmetry',
+  thirds: 'Facial thirds',
+  goldenRatio: 'Golden ratio',
+  jawline: 'Jawline',
+  cheekbones: 'Cheekbones',
+  eyes: 'Eyes',
+  lips: 'Lips',
+  nose: 'Nose',
+  chin: 'Chin',
+}
+
 const PHI = 1.618
 
 export function computeMetrics(m: RawMeasurements): Metric[] {
   const metrics: Metric[] = []
-  const add = (id: string, label: string, category: CategoryId, value: number, ideal: number, tolerance: number, unit: string, hint: string) => {
-    metrics.push({ id, label, category, value, ideal, tolerance, score: scoreFromRange(value, ideal, tolerance), weight: CATEGORY_WEIGHTS[category], unit, hint })
+  const add = (
+    id: string, label: string, category: CategoryId,
+    value: number, ideal: number, tolerance: number,
+    unit: string, hint: string,
+  ) => {
+    metrics.push({ id, label, category, value, ideal, tolerance, score: scoreFromRange(value, ideal, tolerance), unit, hint })
   }
 
   const faceWtoL = m.faceWidth / m.faceLength
@@ -204,7 +206,7 @@ export function computeMetrics(m: RawMeasurements): Metric[] {
   // Eyes
   add('eye_dist', 'Eye separation', 'eyes', m.interPupil / m.faceWidth, 0.46, 0.05, '', 'Pupil distance relative to face width.')
   add('eye_ratio', 'Eye width / height', 'eyes', m.eyeWidth / m.eyeHeight, 3.1, 0.6, '', 'Eye aspect ratio (W/H).')
-  add('eye_tilt', 'Canthal tilt', 'eyes', (m.canthalTiltL + m.canthalTiltR) / 2, -5, 6, 'deg', 'Positive (upward outer corner) tilt is preferred.')
+  add('eye_tilt', 'Canthal tilt', 'eyes', (m.canthalTiltL + m.canthalTiltR) / 2, 5, 7, 'deg', 'A slightly positive (upward outer corner) tilt is the common preference; wide natural variation exists.')
   add('eye_brow', 'Brow-to-eye gap', 'eyes', m.browHeight / m.eyeHeight, 0.55, 0.25, '', 'Brow height relative to eye height.')
 
   // Lips
@@ -224,21 +226,13 @@ export function computeMetrics(m: RawMeasurements): Metric[] {
 }
 
 export interface ScoreBreakdown {
-  categories: { id: CategoryId; label: string; score: number; weight: number }[]
+  categories: { id: CategoryId; label: string; score: number; weight: number; hasData: boolean }[]
+  /** Weighted mean over categories WITH data, 0..100. */
   composite: number
+  /** Legacy band label kept for existing exports; entertainment-oriented. */
   pslBand: number
-}
-
-export const CATEGORY_LABELS: Record<CategoryId, string> = {
-  symmetry: 'Symmetry',
-  thirds: 'Facial thirds',
-  goldenRatio: 'Golden ratio',
-  jawline: 'Jawline',
-  cheekbones: 'Cheekbones',
-  eyes: 'Eyes',
-  lips: 'Lips',
-  nose: 'Nose',
-  chin: 'Chin',
+  /** Fraction of total category weight supported by real measurements (0..1). */
+  coverage: number
 }
 
 export function scoreBreakdown(metrics: Metric[]): ScoreBreakdown {
@@ -249,17 +243,26 @@ export function scoreBreakdown(metrics: Metric[]): ScoreBreakdown {
     entry.count += 1
     catScores.set(metric.category, entry)
   }
-  let composite = 0
+
+  let weighted = 0
+  let weightedTotal = 0
   const categories = (Object.keys(CATEGORY_WEIGHTS) as CategoryId[]).map((id) => {
     const entry = catScores.get(id)
-    const score = entry && entry.count > 0 ? entry.sum / entry.count : 0
-    composite += score * CATEGORY_WEIGHTS[id]
-    return { id, label: CATEGORY_LABELS[id], score, weight: CATEGORY_WEIGHTS[id] }
+    const hasData = Boolean(entry && entry.count > 0)
+    const score = entry && hasData ? entry.sum / entry.count : 0
+    // Missing categories no longer silently drag the composite to zero: the
+    // weighted mean runs over categories that actually have measurements, and
+    // coverage reports how much of the model was supported.
+    if (hasData) {
+      weighted += score * CATEGORY_WEIGHTS[id]
+      weightedTotal += CATEGORY_WEIGHTS[id]
+    }
+    return { id, label: CATEGORY_LABELS[id], score, weight: CATEGORY_WEIGHTS[id], hasData }
   })
-  const totalWeight = (Object.keys(CATEGORY_WEIGHTS) as CategoryId[]).reduce((a, c) => a + CATEGORY_WEIGHTS[c], 0)
-  const compositeScore = Math.round((composite / totalWeight) * 100)
+
+  const compositeScore = Math.round((weighted / (weightedTotal || 1)) * 100)
   const pslBand = Math.max(1, Math.min(10, Math.round(1 + (compositeScore / 100) * 9)))
-  return { categories, composite: compositeScore, pslBand }
+  return { categories, composite: compositeScore, pslBand, coverage: weightedTotal / 100 }
 }
 
 export interface AdviceItem {

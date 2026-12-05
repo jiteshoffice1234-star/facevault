@@ -1,5 +1,15 @@
+/**
+ * MediaPipe Face Landmarker wrapper.
+ *
+ * Two singletons: an IMAGE-mode landmarker for uploaded photos and a
+ * VIDEO-mode landmarker (with temporal smoothing, blendshapes and facial
+ * transformation matrices) for the live scanner. Both share the same WASM
+ * fileset; neither is created twice.
+ */
 import { FilesetResolver, FaceLandmarker } from '@mediapipe/tasks-vision'
-import type { Landmarks } from './geometry'
+import type { Mesh } from './landmarks'
+import type { Pose } from './pose'
+import { poseFromMatrix } from './pose'
 
 export interface EngineImage {
   width: number
@@ -7,13 +17,16 @@ export interface EngineImage {
   data: Uint8ClampedArray
 }
 
-export interface DetectionResult {
-  landmarks: Landmarks
-  confidence: number
+export interface ImageDetection {
+  meshes: Mesh[]
+  matrixPose: Pose | null
 }
 
-let landmarker: FaceLandmarker | null = null
-let loadingPromise: Promise<FaceLandmarker> | null = null
+let imageLandmarker: FaceLandmarker | null = null
+let videoLandmarker: FaceLandmarker | null = null
+let imagePromise: Promise<FaceLandmarker> | null = null
+let videoPromise: Promise<FaceLandmarker> | null = null
+let filesetPromise: Promise<Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>> | null = null
 
 // Base-aware paths: works at '/' (local dev, Capacitor) and under a subpath
 // like '/facevault/' (GitHub Pages).
@@ -21,70 +34,147 @@ const base = import.meta.env.BASE_URL ?? '/'
 export const WASM_PATH = `${base}models/wasm`
 export const MODEL_PATH = `${base}models/face_landmarker.task`
 
-export async function getLandmarker(): Promise<FaceLandmarker> {
-  if (landmarker) return landmarker
-  if (loadingPromise) return loadingPromise
-  loadingPromise = (async () => {
-    const fileset = await FilesetResolver.forVisionTasks(WASM_PATH)
-    const tryCreate = (delegate: 'GPU' | 'CPU') =>
-      FaceLandmarker.createFromOptions(fileset, {
-        baseOptions: {
-          modelAssetPath: MODEL_PATH,
-          delegate,
-        },
-        outputFaceBlendshapes: false,
-        runningMode: 'IMAGE',
-        numFaces: 1,
-      })
-    try {
-      landmarker = await tryCreate('GPU')
-    } catch {
-      landmarker = await tryCreate('CPU')
-    }
-    return landmarker
-  })().catch((e) => {
-    // Clear the cached failure so a later attempt can retry.
-    loadingPromise = null
-    throw e
+function getFileset() {
+  if (!filesetPromise) {
+    filesetPromise = FilesetResolver.forVisionTasks(WASM_PATH)
+  }
+  return filesetPromise
+}
+
+async function create(delegate: 'GPU' | 'CPU', mode: 'IMAGE' | 'VIDEO'): Promise<FaceLandmarker> {
+  const fileset = await getFileset()
+  return FaceLandmarker.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: MODEL_PATH, delegate },
+    outputFaceBlendshapes: mode === 'VIDEO',
+    outputFacialTransformationMatrixes: true,
+    runningMode: mode,
+    numFaces: 2, // allow detecting a second face instead of silently tracking one
   })
-  return loadingPromise
+}
+
+async function createWithFallback(delegate: 'GPU' | 'CPU', mode: 'IMAGE' | 'VIDEO'): Promise<FaceLandmarker> {
+  try {
+    return await create(delegate, mode)
+  } catch (e) {
+    // Only fall back when the delegate itself failed; a missing model file
+    // fails for both delegates and should surface.
+    if (delegate === 'GPU') {
+      const msg = String((e as Error)?.message ?? '')
+      if (/delegate|GPU|wasm|instantiate/i.test(msg)) return create('CPU', mode)
+    }
+    throw e
+  }
+}
+
+export async function getImageLandmarker(): Promise<FaceLandmarker> {
+  if (imageLandmarker) return imageLandmarker
+  if (!imagePromise) {
+    imagePromise = createWithFallback('GPU', 'IMAGE').then((l) => (imageLandmarker = l)).catch((e) => {
+      imagePromise = null
+      throw e
+    })
+  }
+  return imagePromise
+}
+
+export async function getVideoLandmarker(): Promise<FaceLandmarker> {
+  if (videoLandmarker) return videoLandmarker
+  if (!videoPromise) {
+    videoPromise = createWithFallback('GPU', 'VIDEO').then((l) => (videoLandmarker = l)).catch((e) => {
+      videoPromise = null
+      throw e
+    })
+  }
+  return videoPromise
+}
+
+export async function getLandmarker(): Promise<FaceLandmarker> {
+  return getImageLandmarker()
+}
+
+/** Reusable scratch canvas for reading pixels off a video element or bitmap. */
+let scratch: HTMLCanvasElement | null = null
+function scratchCtx(width: number, height: number): CanvasRenderingContext2D {
+  if (!scratch) scratch = document.createElement('canvas')
+  if (scratch.width !== width || scratch.height !== height) {
+    scratch.width = width
+    scratch.height = height
+  }
+  const ctx = scratch.getContext('2d', { willReadFrequently: true })
+  if (!ctx) throw new Error('Canvas 2D context unavailable')
+  return ctx
 }
 
 export function toEngineImage(source: ImageBitmap | HTMLCanvasElement | HTMLVideoElement): EngineImage {
-  const w = source.width
-  const h = source.height
-  const canvas = document.createElement('canvas')
-  canvas.width = w
-  canvas.height = h
-  const ctx = canvas.getContext('2d', { willReadFrequently: true })
-  if (!ctx) throw new Error('Canvas 2D context unavailable')
-  ctx.drawImage(source, 0, 0)
+  const w = 'videoWidth' in source ? source.videoWidth : source.width
+  const h = 'videoHeight' in source ? source.videoHeight : source.height
+  const ctx = scratchCtx(w, h)
+  ctx.drawImage(source as CanvasImageSource, 0, 0, w, h)
   const data = ctx.getImageData(0, 0, w, h).data
-  return { width: w, height: h, data }
+  return { width: w, height: h, data: new Uint8ClampedArray(data) }
 }
 
 export function imageBitmapFromFile(file: File): Promise<ImageBitmap> {
-  return createImageBitmap(file)
+  return createImageBitmap(file, { imageOrientation: 'from-image' })
 }
 
-export async function detectFromImage(image: EngineImage): Promise<DetectionResult | null> {
-  const lm = await getLandmarker()
-  const source = new ImageData(new Uint8ClampedArray(image.data), image.width, image.height)
-  const result = lm.detect(source)
-  if (!result.faceLandmarks || result.faceLandmarks.length === 0) return null
-  const face = result.faceLandmarks[0]
-  const landmarks: Landmarks = face.map((pt) => ({ x: pt.x, y: pt.y, z: pt.z }))
-  return { landmarks, confidence: 1 }
+function extractMeshes(result: FaceLandmarkerResultLike): Mesh[] {
+  if (!result?.faceLandmarks) return []
+  return result.faceLandmarks.map((face) => face.map((pt) => ({ x: pt.x, y: pt.y, z: pt.z ?? 0 })))
+}
+
+interface FaceLandmarkerResultLike {
+  faceLandmarks?: { x: number; y: number; z?: number }[][]
+  facialTransformationMatrixes?: { data: number[]; rows: number; columns: number }[]
+}
+
+/** Detect faces in a still image. Deterministic for identical input. */
+export async function detectFromImage(source: EngineImage): Promise<ImageDetection | null> {
+  const landmarker = await getImageLandmarker()
+  const imageData = new ImageData(new Uint8ClampedArray(source.data), source.width, source.height)
+  const result = landmarker.detect(imageData) as unknown as FaceLandmarkerResultLike
+  const meshes = extractMeshes(result)
+  if (meshes.length === 0) return null
+  const matrix = result.facialTransformationMatrixes?.[0]
+  return { meshes, matrixPose: matrix ? poseFromMatrix(matrix) : null }
+}
+
+/** Detect faces in a live video frame. Call once per frame with a rising timestamp. */
+export async function detectFromVideo(
+  video: HTMLVideoElement,
+  timestampMs: number,
+): Promise<ImageDetection | null> {
+  const landmarker = await getVideoLandmarker()
+  const result = landmarker.detectForVideo(video, timestampMs) as unknown as FaceLandmarkerResultLike
+  const meshes = extractMeshes(result)
+  if (meshes.length === 0) return null
+  const matrix = result.facialTransformationMatrixes?.[0]
+  const pose = matrix ? poseFromMatrix(matrix) : null
+  return { meshes, matrixPose: pose }
+}
+
+/** Blendshapes from the last VIDEO-mode result, keyed by categoryName. */
+export function blendshapesFromResult(result: unknown): Record<string, number> | null {
+  const r = result as { faceBlendshapes?: { categories: { categoryName: string; score: number }[] }[] }
+  const first = r?.faceBlendshapes?.[0]
+  if (!first?.categories) return null
+  const out: Record<string, number> = {}
+  for (const c of first.categories) out[c.categoryName] = c.score
+  return out
 }
 
 export function releaseLandmarker(): void {
-  if (landmarker) {
-    try {
-      landmarker.close()
-    } catch {
-      /* ignore */
+  for (const l of [imageLandmarker, videoLandmarker]) {
+    if (l) {
+      try {
+        l.close()
+      } catch {
+        /* ignore */
+      }
     }
   }
-  landmarker = null
-  loadingPromise = null
+  imageLandmarker = null
+  videoLandmarker = null
+  imagePromise = null
+  videoPromise = null
 }
