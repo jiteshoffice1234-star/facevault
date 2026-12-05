@@ -13,6 +13,11 @@ Local AI face analysis, golden-ratio scoring, and digital avatar studio.
 
 - **Face scan** - webcam or photo upload, processed 100% on-device with
   Google MediaPipe Face Landmarker (478 3D landmarks, WebAssembly).
+  The scanner grades every frame for face size, centering, lighting,
+  sharpness, head pose, open eyes and stability, tells you exactly what to
+  fix, then captures a multi-frame burst and combines the frames with a
+  median so the measurement is one stable geometry. Every result carries a
+  scan-confidence rating.
 - **Umax-style face score** - deterministic 0-100 composite from nine weighted
   categories (symmetry, facial thirds, golden ratio, jawline, cheekbones, eyes,
   lips, nose, chin) plus a PSL 1-10 band.
@@ -68,6 +73,16 @@ AI_JSON_MODE=0
 
 The `.env` is gitignored - never commit a real key. Any OpenAI-compatible
 endpoint works (Groq, OpenRouter, local Ollama); see `.env.example`.
+
+**Frontend on a different origin?** If the frontend is hosted separately
+(GitHub Pages), point it at the backend at build time:
+
+```bash
+VITE_API_BASE=https://your-backend-origin npm run build
+```
+
+Without it the client calls the same origin; with no backend reachable the
+UI falls back to the rule-based advisor.
 
 ### Quality evaluation
 

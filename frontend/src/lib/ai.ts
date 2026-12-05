@@ -46,6 +46,16 @@ export function buildAIPayload(analysis: FaceAnalysis) {
 }
 
 /**
+ * Base URL of the AI advice backend. Empty by default: the request goes to
+ * the same origin, which is correct when the frontend is served BY the
+ * backend (docker, express static, capacitor dev server). When the frontend
+ * is hosted separately (GitHub Pages), set VITE_API_BASE to the backend's
+ * origin at build time, e.g. VITE_API_BASE=https://facevault-api.example.com.
+ * With no reachable backend the UI falls back to the rule-based advisor.
+ */
+const API_BASE = (import.meta.env.VITE_API_BASE ?? '').toString().replace(/\/+$/, '')
+
+/**
  * POST the numeric metrics to the backend AI advisor.
  * Throws on network failure; the component handles the response shape.
  * A hard client-side timeout (40s) caps how long the spinner can run, even if
@@ -61,7 +71,7 @@ export async function requestAIAdvice(analysis: FaceAnalysis, signal?: AbortSign
   }
   timeoutSignal.addEventListener('abort', onAbort)
   try {
-    const res = await fetch('/api/ai/advice', {
+    const res = await fetch(`${API_BASE}/api/ai/advice`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(buildAIPayload(analysis)),
