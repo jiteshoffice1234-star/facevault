@@ -22,7 +22,7 @@ interface ScanPageProps {
 type Stage = 'idle' | 'starting' | 'live' | 'capturing' | 'analyzing' | 'analyzed' | 'error'
 
 /** How many consecutive "ready" frames (~10/s) before auto-capture arms. */
-const READY_STREAK_NEEDED = 10
+const READY_STREAK_NEEDED = 6
 /** Frames collected for the multi-frame pipeline. */
 const CAPTURE_FRAMES = DEFAULT_SCAN_SETTINGS.requiredFrames
 /** The preview canvas is a mirrored square crop of the camera feed. */
@@ -61,6 +61,7 @@ export default function ScanPage({ onAnalyzed, initialAnalysis, initialLandmarks
   const stageRef = useRef<Stage>(initialAnalysis ? 'analyzed' : 'idle')
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const runningRef = useRef(false)
+  const armedRef = useRef(false)
   const seqRef = useRef<number>(0)
 
   const [stage, setStage] = useState<Stage>(initialAnalysis ? 'analyzed' : 'idle')
@@ -94,6 +95,7 @@ export default function ScanPage({ onAnalyzed, initialAnalysis, initialLandmarks
     }
     prevMeshRef.current = null
     readyStreakRef.current = 0
+    armedRef.current = false
     setReadyStreak(0)
   }, [])
 
@@ -103,6 +105,7 @@ export default function ScanPage({ onAnalyzed, initialAnalysis, initialLandmarks
   const collectAndAnalyze = useCallback(async () => {
     const canvas = canvasRef.current
     if (!canvas) return
+    armedRef.current = true
     setStageBoth('capturing')
     const candidates: ScanCandidate[] = []
     for (let i = 0; i < CAPTURE_FRAMES; i++) {
@@ -121,7 +124,7 @@ export default function ScanPage({ onAnalyzed, initialAnalysis, initialLandmarks
           candidates.push({ frame, quality: q, mesh: detection.meshes[0], capturedAt: Date.now() })
         }
       }
-      await sleep(150)
+      await sleep(120)
     }
     const aggregated = aggregateFrames(candidates)
     const chosenMesh = aggregated ? aggregated.mesh : candidates[0]?.mesh
@@ -211,11 +214,13 @@ export default function ScanPage({ onAnalyzed, initialAnalysis, initialLandmarks
       if (q.state === 'ready') {
         readyStreakRef.current += 1
         setReadyStreak(readyStreakRef.current)
-        if (readyStreakRef.current >= READY_STREAK_NEEDED) {
-          // Arm auto-capture with a visible 3-2-1.
+        if (readyStreakRef.current >= READY_STREAK_NEEDED && !armedRef.current) {
+          // Arm auto-capture with a visible 3-2-1. The armedRef guard stops
+          // the still-running preview loop from arming a second countdown.
+          armedRef.current = true
           for (let c = 3; c >= 1; c--) {
             setCountdown(c)
-            await sleep(650)
+            await sleep(450)
             if (stageRef.current !== 'live') {
               setCountdown(null)
               return
@@ -593,6 +598,16 @@ export default function ScanPage({ onAnalyzed, initialAnalysis, initialLandmarks
                 >
                   {showOverlay ? 'Hide guide' : 'Show guide'}
                 </button>
+                {stage === 'live' && (
+                  <button
+                    style={btn('primary')}
+                    onClick={() => {
+                      if (!armedRef.current) void collectAndAnalyze()
+                    }}
+                  >
+                    Capture now
+                  </button>
+                )}
               </>
             )}
             {stage === 'error' && (

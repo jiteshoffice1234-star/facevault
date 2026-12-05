@@ -72,12 +72,12 @@ export const DEFAULT_QUALITY_CONFIG: QualityConfig = {
   minLuma: 0.22,
   maxLuma: 0.92,
   minContrast: 0.05,
-  minSharpness: 26,
+  minSharpness: 20,
   maxRollDeg: 14,
   maxYawDeg: 18,
   maxPitchDeg: 16,
   maxEyeBlink: 0.55,
-  maxMovement: 0.035,
+  maxMovement: 0.05,
 }
 
 export const QUALITY_MESSAGES: Record<QualityIssue | 'ready', string> = {
