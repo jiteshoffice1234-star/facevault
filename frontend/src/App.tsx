@@ -2,7 +2,10 @@ import { useEffect, useState } from 'react'
 import type { JSX } from 'react'
 import ScanPage from './pages/ScanPage'
 import DashboardPage from './pages/DashboardPage'
+import PlannerPage from './pages/PlannerPage'
+import ProgressPage from './pages/ProgressPage'
 import './dashboard.css'
+import './journey.css'
 import AvatarPage from './pages/AvatarPage'
 import ThemesPage from './pages/ThemesPage'
 import AboutPage from './pages/AboutPage'
@@ -10,22 +13,24 @@ import { PrivacyPage, TermsPage, DisclaimerPage } from './pages/LegalPages'
 import { useTheme } from './state/theme'
 import type { FaceAnalysis } from './lib/analysis'
 import type { Landmarks } from './lib/geometry'
-import { ScanIcon, AvatarIcon, ThemesIcon, AboutIcon, DashboardIcon } from './components/icons'
+import { saveScan, getHistory } from './lib/storage'
+import { ScanIcon, AvatarIcon, ThemesIcon, AboutIcon, DashboardIcon, PlannerIcon, ProgressIcon } from './components/icons'
 
-type Page = 'dashboard' | 'scan' | 'avatar' | 'themes' | 'about' | 'privacy' | 'terms' | 'disclaimer'
+type Page = 'dashboard' | 'scan' | 'planner' | 'progress' | 'avatar' | 'themes' | 'about' | 'privacy' | 'terms' | 'disclaimer'
 
 const nav: { id: Page; label: string; icon: (props: { size?: number }) => JSX.Element }[] = [
   { id: 'dashboard', label: 'Home', icon: DashboardIcon },
   { id: 'scan', label: 'Scan', icon: ScanIcon },
+  { id: 'planner', label: 'Plan', icon: PlannerIcon },
+  { id: 'progress', label: 'Progress', icon: ProgressIcon },
   { id: 'avatar', label: 'Avatar', icon: AvatarIcon },
-  { id: 'themes', label: 'Themes', icon: ThemesIcon },
-  { id: 'about', label: 'About', icon: AboutIcon },
 ]
 
 export default function App() {
   const [page, setPage] = useState<Page>('dashboard')
   const { themeId, setThemeId, themesList, theme } = useTheme()
   const [analysis, setAnalysis] = useState<FaceAnalysis | null>(null)
+  const [historyCount, setHistoryCount] = useState(() => getHistory().length)
   const [landmarks, setLandmarks] = useState<Landmarks | null>(null)
   const [imageDataUrl, setImageDataUrl] = useState<string | null>(null)
   const [renderKey, setRenderKey] = useState(0)
@@ -37,6 +42,7 @@ export default function App() {
 
   const handleAnalyzed = (a: FaceAnalysis, lm: Landmarks, img: HTMLCanvasElement) => {
     setAnalysis(a)
+    setHistoryCount(saveScan(a).length)
     setLandmarks(lm)
     try {
       setImageDataUrl(img.toDataURL('image/jpeg', 0.6))
@@ -163,7 +169,9 @@ export default function App() {
       </header>
 
       <main style={{ flex: 1 }} key={renderKey} className="fade-in">
-        {page === 'dashboard' && <DashboardPage onNavigate={navigate} hasAnalysis={!!analysis} />}
+        {page === 'dashboard' && <DashboardPage onNavigate={navigate} hasAnalysis={!!analysis || historyCount > 0} />}
+        {page === 'planner' && <PlannerPage analysis={analysis} />}
+        {page === 'progress' && <ProgressPage />}
         {page === 'scan' && (
           <ScanPage
             onAnalyzed={handleAnalyzed}
