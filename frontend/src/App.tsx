@@ -1,6 +1,13 @@
 import { useEffect, useState } from 'react'
 import type { JSX } from 'react'
 import ScanPage from './pages/ScanPage'
+import DashboardPage from './pages/DashboardPage'
+import PlannerPage from './pages/PlannerPage'
+import ProgressPage from './pages/ProgressPage'
+import HairStudioPage from './pages/HairStudioPage'
+import './dashboard.css'
+import './journey.css'
+import './hair.css'
 import AvatarPage from './pages/AvatarPage'
 import ThemesPage from './pages/ThemesPage'
 import AboutPage from './pages/AboutPage'
@@ -8,21 +15,24 @@ import { PrivacyPage, TermsPage, DisclaimerPage } from './pages/LegalPages'
 import { useTheme } from './state/theme'
 import type { FaceAnalysis } from './lib/analysis'
 import type { Landmarks } from './lib/geometry'
-import { ScanIcon, AvatarIcon, ThemesIcon, AboutIcon } from './components/icons'
+import { saveScan, getHistory, getLatestAnalysis } from './lib/storage'
+import { ScanIcon, AvatarIcon, DashboardIcon, PlannerIcon, ProgressIcon } from './components/icons'
 
-type Page = 'scan' | 'avatar' | 'themes' | 'about' | 'privacy' | 'terms' | 'disclaimer'
+type Page = 'dashboard' | 'scan' | 'planner' | 'progress' | 'hair' | 'avatar' | 'themes' | 'about' | 'privacy' | 'terms' | 'disclaimer'
 
 const nav: { id: Page; label: string; icon: (props: { size?: number }) => JSX.Element }[] = [
+  { id: 'dashboard', label: 'Home', icon: DashboardIcon },
   { id: 'scan', label: 'Scan', icon: ScanIcon },
+  { id: 'planner', label: 'Plan', icon: PlannerIcon },
+  { id: 'progress', label: 'Progress', icon: ProgressIcon },
   { id: 'avatar', label: 'Avatar', icon: AvatarIcon },
-  { id: 'themes', label: 'Themes', icon: ThemesIcon },
-  { id: 'about', label: 'About', icon: AboutIcon },
 ]
 
 export default function App() {
-  const [page, setPage] = useState<Page>('scan')
+  const [page, setPage] = useState<Page>('dashboard')
   const { themeId, setThemeId, themesList, theme } = useTheme()
-  const [analysis, setAnalysis] = useState<FaceAnalysis | null>(null)
+  const [analysis, setAnalysis] = useState<FaceAnalysis | null>(() => getLatestAnalysis())
+  const [historyCount, setHistoryCount] = useState(() => getHistory().length)
   const [landmarks, setLandmarks] = useState<Landmarks | null>(null)
   const [imageDataUrl, setImageDataUrl] = useState<string | null>(null)
   const [renderKey, setRenderKey] = useState(0)
@@ -32,8 +42,20 @@ export default function App() {
     if (meta) meta.setAttribute('content', theme.palette.bg)
   }, [theme])
 
+  useEffect(() => {
+    const clear = () => {
+      setAnalysis(null)
+      setHistoryCount(0)
+      setLandmarks(null)
+      setImageDataUrl(null)
+    }
+    window.addEventListener('facevault:progress-cleared', clear)
+    return () => window.removeEventListener('facevault:progress-cleared', clear)
+  }, [])
+
   const handleAnalyzed = (a: FaceAnalysis, lm: Landmarks, img: HTMLCanvasElement) => {
     setAnalysis(a)
+    setHistoryCount(saveScan(a).length)
     setLandmarks(lm)
     try {
       setImageDataUrl(img.toDataURL('image/jpeg', 0.6))
@@ -67,7 +89,7 @@ export default function App() {
         }}
       >
         <button
-          onClick={() => navigate('scan')}
+          onClick={() => navigate('dashboard')}
           aria-label="FaceVault home"
           style={{ background: 'none', border: 'none', display: 'flex', alignItems: 'center', gap: 'var(--space-sm)', padding: 0 }}
         >
@@ -160,6 +182,10 @@ export default function App() {
       </header>
 
       <main style={{ flex: 1 }} key={renderKey} className="fade-in">
+        {page === 'dashboard' && <DashboardPage onNavigate={navigate} hasAnalysis={!!analysis || historyCount > 0} />}
+        {page === 'planner' && <PlannerPage analysis={analysis} />}
+        {page === 'progress' && <ProgressPage />}
+        {page === 'hair' && <HairStudioPage imageDataUrl={imageDataUrl} landmarks={landmarks} onScan={() => navigate('scan')} />}
         {page === 'scan' && (
           <ScanPage
             onAnalyzed={handleAnalyzed}
@@ -224,7 +250,7 @@ export default function App() {
           padding: '6px 8px calc(6px + var(--safe-bottom))',
         }}
       >
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 4 }}>
           {nav.map((n) => {
             const Icon = n.icon
             const active = page === n.id
