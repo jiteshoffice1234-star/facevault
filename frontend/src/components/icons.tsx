@@ -139,3 +139,14 @@ export function CloseIcon(props: IconProps) {
     </svg>
   )
 }
+
+export function DashboardIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <rect x="3" y="3" width="8" height="8" rx="2" />
+      <rect x="14" y="3" width="7" height="5" rx="2" />
+      <rect x="14" y="11" width="7" height="10" rx="2" />
+      <rect x="3" y="14" width="8" height="7" rx="2" />
+    </svg>
+  )
+}
