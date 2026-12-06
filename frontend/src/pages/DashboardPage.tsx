@@ -1,6 +1,6 @@
 import type { CSSProperties, ReactNode } from 'react'
 
-type Destination = 'scan' | 'avatar' | 'themes'
+type Destination = 'scan' | 'avatar' | 'themes' | 'planner' | 'progress'
 
 interface DashboardPageProps {
   onNavigate: (page: Destination) => void
@@ -72,6 +72,16 @@ export default function DashboardPage({ onNavigate, hasAnalysis }: DashboardPage
             <Mark>◉</Mark><span className="dashboard-card-status">READY</span>
             <h3>Avatar studio</h3><p>Create a stylized face avatar, customize its look and export your artwork.</p>
             <span className="dashboard-card-link">Create avatar <b>↗</b></span>
+          </button>
+          <button className="dashboard-tool-card" onClick={() => onNavigate('planner')}>
+            <Mark>✓</Mark><span className="dashboard-card-status">READY</span>
+            <h3>Glow-up planner</h3><p>Build a daily routine with grooming, wellbeing and style habits you can actually keep.</p>
+            <span className="dashboard-card-link">Open daily plan <b>↗</b></span>
+          </button>
+          <button className="dashboard-tool-card" onClick={() => onNavigate('progress')}>
+            <Mark>⌁</Mark><span className="dashboard-card-status">READY</span>
+            <h3>Progress tracker</h3><p>Keep a private scan archive, compare reports and see your routine consistency.</p>
+            <span className="dashboard-card-link">View progress <b>↗</b></span>
           </button>
           <button className="dashboard-tool-card" onClick={() => onNavigate('themes')}>
             <Mark>◐</Mark><span className="dashboard-card-status">READY</span>
