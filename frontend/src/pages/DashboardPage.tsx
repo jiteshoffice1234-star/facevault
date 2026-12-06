@@ -1,6 +1,6 @@
 import type { CSSProperties, ReactNode } from 'react'
 
-type Destination = 'scan' | 'avatar' | 'themes' | 'planner' | 'progress'
+type Destination = 'scan' | 'avatar' | 'themes' | 'planner' | 'progress' | 'hair'
 
 interface DashboardPageProps {
   onNavigate: (page: Destination) => void
@@ -82,6 +82,11 @@ export default function DashboardPage({ onNavigate, hasAnalysis }: DashboardPage
             <Mark>⌁</Mark><span className="dashboard-card-status">READY</span>
             <h3>Progress tracker</h3><p>Keep a private scan archive, compare reports and see your routine consistency.</p>
             <span className="dashboard-card-link">View progress <b>↗</b></span>
+          </button>
+          <button className="dashboard-tool-card" onClick={() => onNavigate('hair')}>
+            <Mark>✂</Mark><span className="dashboard-card-status">BETA</span>
+            <h3>Hair Studio</h3><p>Preview haircut silhouettes and colour concepts on your latest local scan image.</p>
+            <span className="dashboard-card-link">Try hair concepts <b>↗</b></span>
           </button>
           <button className="dashboard-tool-card" onClick={() => onNavigate('themes')}>
             <Mark>◐</Mark><span className="dashboard-card-status">READY</span>
