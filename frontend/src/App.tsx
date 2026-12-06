@@ -4,8 +4,10 @@ import ScanPage from './pages/ScanPage'
 import DashboardPage from './pages/DashboardPage'
 import PlannerPage from './pages/PlannerPage'
 import ProgressPage from './pages/ProgressPage'
+import HairStudioPage from './pages/HairStudioPage'
 import './dashboard.css'
 import './journey.css'
+import './hair.css'
 import AvatarPage from './pages/AvatarPage'
 import ThemesPage from './pages/ThemesPage'
 import AboutPage from './pages/AboutPage'
@@ -16,7 +18,7 @@ import type { Landmarks } from './lib/geometry'
 import { saveScan, getHistory } from './lib/storage'
 import { ScanIcon, AvatarIcon, DashboardIcon, PlannerIcon, ProgressIcon } from './components/icons'
 
-type Page = 'dashboard' | 'scan' | 'planner' | 'progress' | 'avatar' | 'themes' | 'about' | 'privacy' | 'terms' | 'disclaimer'
+type Page = 'dashboard' | 'scan' | 'planner' | 'progress' | 'hair' | 'avatar' | 'themes' | 'about' | 'privacy' | 'terms' | 'disclaimer'
 
 const nav: { id: Page; label: string; icon: (props: { size?: number }) => JSX.Element }[] = [
   { id: 'dashboard', label: 'Home', icon: DashboardIcon },
@@ -172,6 +174,7 @@ export default function App() {
         {page === 'dashboard' && <DashboardPage onNavigate={navigate} hasAnalysis={!!analysis || historyCount > 0} />}
         {page === 'planner' && <PlannerPage analysis={analysis} />}
         {page === 'progress' && <ProgressPage />}
+        {page === 'hair' && <HairStudioPage imageDataUrl={imageDataUrl} landmarks={landmarks} onScan={() => navigate('scan')} />}
         {page === 'scan' && (
           <ScanPage
             onAnalyzed={handleAnalyzed}
