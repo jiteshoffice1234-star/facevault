@@ -150,3 +150,21 @@ export function DashboardIcon(props: IconProps) {
     </svg>
   )
 }
+
+export function PlannerIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <rect x="4" y="4" width="16" height="17" rx="2" />
+      <path d="M8 2v4M16 2v4M4 9h16M8 13h3M8 17h6" />
+    </svg>
+  )
+}
+export function ProgressIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M4 19V5M4 19h17" />
+      <path d="m7 15 4-4 3 2 6-7" />
+      <path d="M16 6h4v4" />
+    </svg>
+  )
+}
