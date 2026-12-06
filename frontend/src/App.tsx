@@ -15,7 +15,7 @@ import { PrivacyPage, TermsPage, DisclaimerPage } from './pages/LegalPages'
 import { useTheme } from './state/theme'
 import type { FaceAnalysis } from './lib/analysis'
 import type { Landmarks } from './lib/geometry'
-import { saveScan, getHistory } from './lib/storage'
+import { saveScan, getHistory, getLatestAnalysis } from './lib/storage'
 import { ScanIcon, AvatarIcon, DashboardIcon, PlannerIcon, ProgressIcon } from './components/icons'
 
 type Page = 'dashboard' | 'scan' | 'planner' | 'progress' | 'hair' | 'avatar' | 'themes' | 'about' | 'privacy' | 'terms' | 'disclaimer'
@@ -31,7 +31,7 @@ const nav: { id: Page; label: string; icon: (props: { size?: number }) => JSX.El
 export default function App() {
   const [page, setPage] = useState<Page>('dashboard')
   const { themeId, setThemeId, themesList, theme } = useTheme()
-  const [analysis, setAnalysis] = useState<FaceAnalysis | null>(null)
+  const [analysis, setAnalysis] = useState<FaceAnalysis | null>(() => getLatestAnalysis())
   const [historyCount, setHistoryCount] = useState(() => getHistory().length)
   const [landmarks, setLandmarks] = useState<Landmarks | null>(null)
   const [imageDataUrl, setImageDataUrl] = useState<string | null>(null)
