@@ -14,7 +14,7 @@ import { useTheme } from './state/theme'
 import type { FaceAnalysis } from './lib/analysis'
 import type { Landmarks } from './lib/geometry'
 import { saveScan, getHistory } from './lib/storage'
-import { ScanIcon, AvatarIcon, ThemesIcon, AboutIcon, DashboardIcon, PlannerIcon, ProgressIcon } from './components/icons'
+import { ScanIcon, AvatarIcon, DashboardIcon, PlannerIcon, ProgressIcon } from './components/icons'
 
 type Page = 'dashboard' | 'scan' | 'planner' | 'progress' | 'avatar' | 'themes' | 'about' | 'privacy' | 'terms' | 'disclaimer'
 
