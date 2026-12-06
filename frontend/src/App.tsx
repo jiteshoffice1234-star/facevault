@@ -228,7 +228,7 @@ export default function App() {
           padding: '6px 8px calc(6px + var(--safe-bottom))',
         }}
       >
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 4 }}>
           {nav.map((n) => {
             const Icon = n.icon
             const active = page === n.id
