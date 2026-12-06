@@ -42,6 +42,17 @@ export default function App() {
     if (meta) meta.setAttribute('content', theme.palette.bg)
   }, [theme])
 
+  useEffect(() => {
+    const clear = () => {
+      setAnalysis(null)
+      setHistoryCount(0)
+      setLandmarks(null)
+      setImageDataUrl(null)
+    }
+    window.addEventListener('facevault:progress-cleared', clear)
+    return () => window.removeEventListener('facevault:progress-cleared', clear)
+  }, [])
+
   const handleAnalyzed = (a: FaceAnalysis, lm: Landmarks, img: HTMLCanvasElement) => {
     setAnalysis(a)
     setHistoryCount(saveScan(a).length)
