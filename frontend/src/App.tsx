@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import type { JSX } from 'react'
-import ScanPage from './pages/ScanPage'\nimport DashboardPage from './pages/DashboardPage'\nimport './dashboard.css'
+import ScanPage from './pages/ScanPage'
+import DashboardPage from './pages/DashboardPage'
+import './dashboard.css'
 import AvatarPage from './pages/AvatarPage'
 import ThemesPage from './pages/ThemesPage'
 import AboutPage from './pages/AboutPage'
@@ -13,6 +15,7 @@ import { ScanIcon, AvatarIcon, ThemesIcon, AboutIcon, DashboardIcon } from './co
 type Page = 'dashboard' | 'scan' | 'avatar' | 'themes' | 'about' | 'privacy' | 'terms' | 'disclaimer'
 
 const nav: { id: Page; label: string; icon: (props: { size?: number }) => JSX.Element }[] = [
+  { id: 'dashboard', label: 'Home', icon: DashboardIcon },
   { id: 'scan', label: 'Scan', icon: ScanIcon },
   { id: 'avatar', label: 'Avatar', icon: AvatarIcon },
   { id: 'themes', label: 'Themes', icon: ThemesIcon },
@@ -67,7 +70,7 @@ export default function App() {
         }}
       >
         <button
-          onClick={() => navigate('scan')}
+          onClick={() => navigate('dashboard')}
           aria-label="FaceVault home"
           style={{ background: 'none', border: 'none', display: 'flex', alignItems: 'center', gap: 'var(--space-sm)', padding: 0 }}
         >
@@ -160,7 +163,8 @@ export default function App() {
       </header>
 
       <main style={{ flex: 1 }} key={renderKey} className="fade-in">
-        {page === 'dashboard' && <DashboardPage onNavigate={navigate} hasAnalysis={!!analysis} />}\n        {page === 'scan' && (
+        {page === 'dashboard' && <DashboardPage onNavigate={navigate} hasAnalysis={!!analysis} />}
+        {page === 'scan' && (
           <ScanPage
             onAnalyzed={handleAnalyzed}
             initialAnalysis={analysis}
