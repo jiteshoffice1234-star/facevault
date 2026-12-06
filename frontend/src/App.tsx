@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { JSX } from 'react'
-import ScanPage from './pages/ScanPage'
+import ScanPage from './pages/ScanPage'\nimport DashboardPage from './pages/DashboardPage'\nimport './dashboard.css'
 import AvatarPage from './pages/AvatarPage'
 import ThemesPage from './pages/ThemesPage'
 import AboutPage from './pages/AboutPage'
@@ -8,9 +8,9 @@ import { PrivacyPage, TermsPage, DisclaimerPage } from './pages/LegalPages'
 import { useTheme } from './state/theme'
 import type { FaceAnalysis } from './lib/analysis'
 import type { Landmarks } from './lib/geometry'
-import { ScanIcon, AvatarIcon, ThemesIcon, AboutIcon } from './components/icons'
+import { ScanIcon, AvatarIcon, ThemesIcon, AboutIcon, DashboardIcon } from './components/icons'
 
-type Page = 'scan' | 'avatar' | 'themes' | 'about' | 'privacy' | 'terms' | 'disclaimer'
+type Page = 'dashboard' | 'scan' | 'avatar' | 'themes' | 'about' | 'privacy' | 'terms' | 'disclaimer'
 
 const nav: { id: Page; label: string; icon: (props: { size?: number }) => JSX.Element }[] = [
   { id: 'scan', label: 'Scan', icon: ScanIcon },
@@ -20,7 +20,7 @@ const nav: { id: Page; label: string; icon: (props: { size?: number }) => JSX.El
 ]
 
 export default function App() {
-  const [page, setPage] = useState<Page>('scan')
+  const [page, setPage] = useState<Page>('dashboard')
   const { themeId, setThemeId, themesList, theme } = useTheme()
   const [analysis, setAnalysis] = useState<FaceAnalysis | null>(null)
   const [landmarks, setLandmarks] = useState<Landmarks | null>(null)
@@ -160,7 +160,7 @@ export default function App() {
       </header>
 
       <main style={{ flex: 1 }} key={renderKey} className="fade-in">
-        {page === 'scan' && (
+        {page === 'dashboard' && <DashboardPage onNavigate={navigate} hasAnalysis={!!analysis} />}\n        {page === 'scan' && (
           <ScanPage
             onAnalyzed={handleAnalyzed}
             initialAnalysis={analysis}
