@@ -1,4 +1,4 @@
-import type { CSSProperties } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
 
 type Destination = 'scan' | 'avatar' | 'themes'
 
@@ -14,7 +14,7 @@ const panel: CSSProperties = {
   boxShadow: 'var(--shadow-md)',
 }
 
-function Mark({ children }: { children: React.ReactNode }) {
+function Mark({ children }: { children: ReactNode }) {
   return <span className="dash-mark" aria-hidden="true">{children}</span>
 }
 
